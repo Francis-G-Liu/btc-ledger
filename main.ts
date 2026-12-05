@@ -1,52 +1,52 @@
-// BTC Ledger bot v4: cross-sectional momentum allocation with a mean-reversion dip sleeve,
+// BTC Ledger bot v6: cross-sectional momentum allocation with a mean-reversion dip sleeve,
 // shock exits and a two-tier drawdown breaker, on BTC-quoted 15-minute candles.
 //
-// Protocol (agent-fun/btc-ledger/v1): read one JSON candle line per asset per 15-minute step on stdin,
-// answer exactly one JSON decision line per input line on stdout, exit when stdin closes. Prices are
-// integer pBTC (10^-12 BTC) per whole unit, sent as decimal strings.
+// Protocol (agent-fun/btc-ledger/v1): read one JSON candle line per asset per 15-minute step on
+// stdin, answer exactly one JSON decision line per input line on stdout, exit when stdin closes.
+// Prices are integer pBTC (10^-12 BTC) per whole unit, sent as decimal strings.
 //
 // Strategy (see STRATEGY.md): long-only against BTC. The score is final BTC times (1 - worst
 // drawdown) and every trade costs at least 20% of holdings plus a 0.3% fee, so the bot is built
-// around selectivity first and capture second. It runs three sleeves that share one risk shell:
+// around selectivity first and capture second. Three sleeves share one risk shell:
 //
-// - Ignition sleeve: when the cross-asset average 1-hour momentum and 3-hour momentum clear thrust
-//   bars with breadth (a common-factor move, not a single-asset spike), assets enter staged toward
+// - Ignition sleeve: when the cross-asset average 1-hour and 3-hour momentum clear thrust bars
+//   with breadth (a common-factor move, not a single-asset spike), assets enter staged toward
 //   cross-sectional target weights. Targets come from a volatility-normalized momentum score
-//   (3-hour and 1-hour returns divided by 24-candle volatility), soft-thresholded, powered, given a
-//   leader boost and capped per asset. Weak thrust and single-asset thrust open only 20% probes,
-//   which are upgraded or cut quickly. Adds follow the target weights under confirmation gates, with
-//   a cash reserve so one asset's adds cannot starve another asset's entry, and stranded sub-20%
-//   cash is deployed into the current buy instead of sitting idle.
-// - Dip sleeve: in a range regime (32/48/96-candle returns bounded), an asset that falls at least
-//   about 1% below its 48-candle mean (or 32-candle early on) arms a dip entry; entry waits for the
-//   fall to pause, sizes by armed depth (45/40/35/30%) under a joint dip budget, and is blocked in
-//   freefall, in high volatility, while momentum is still deeply negative, and while the portfolio
-//   is in drawdown unless the dip is deep. A dip that deepens 0.6% past its armed depth within 16
-//   steps buys one averaging-down tranche. Dip exits take profit at +2.2% or on a mean touch above
-//   +1.2%, stop out at a volatility-scaled stop, time out when the bounce is spent, and convert
-//   into trend positions when the bounce thrusts with breadth — so a dip that turns into a trend
+//   (3-hour, 1-hour and 8-hour returns over 24-candle volatility), soft-thresholded, powered,
+//   leader-boosted and capped per asset. Weak thrust and single-asset thrust open only 20%
+//   probes, which are upgraded or cut quickly. Adds follow the target weights under confirmation
+//   gates, with a cash reserve so one asset's adds cannot starve another asset's entry, and
+//   stranded sub-20% cash is deployed into the current buy instead of sitting idle.
+// - Dip sleeve: in a range regime (32/48/96-candle returns bounded), an asset that falls at
+//   least about 1% below its 48-candle mean (or 32-candle early on) arms a dip entry; entry
+//   waits for the fall to pause, sizes by armed depth under a joint dip budget, and is blocked
+//   in freefall, in high volatility, while momentum is still deeply negative, and while the
+//   portfolio is in drawdown unless the dip is deep. A dip that deepens past its armed depth
+//   buys one averaging-down tranche. Dip exits take profit at a fixed gain or on a mean touch,
+//   stop out at a volatility-scaled stop, time out when the bounce is spent, and convert into
+//   trend positions when the bounce thrusts with breadth — so a dip that turns into a trend
 //   birth is held, not sold.
-// - Trend sleeve: a steady grind (96-candle return above +1.2% with a high 32-candle efficiency
-//   ratio) enters without a thrust bar, and persistent high-score trends enter on a persistence count.
+// - Trend sleeve: a steady grind (96-candle return with a high 32-candle efficiency ratio)
+//   enters without a thrust bar, and persistent high-score trends enter on a persistence count.
 //
-// Risk shell: a volatility-scaled trailing stop with graduated derisking (tightened to 1.5% once a
-// position's peak gain passes 7%, so large winners lock in early on a rollover), shock exits on
+// Risk shell: a volatility-scaled trailing stop with graduated derisking (tightened once a
+// position's peak gain is large, so large winners lock in early on a rollover), shock exits on
 // 15/30-minute drops, a breakeven lock, fast-fail and stall exits for unconfirmed entries, a
 // rollover profit-take, trend-decay and time stops, rotation out of a fading holding into a much
-// stronger flat asset, a soft drawdown breaker (entries and adds block beyond 2.2% drawdown, strong
-// ignition may override) and a hard breaker (flatten beyond 3.0%, cool down, then re-enter at
-// reduced size), a losing-streak breaker, volatility-target entry scaling, and an end-of-window
-// hold that keeps winners to the close-sale while still allowing strong-score adds — except that
-// in the last 20 steps a winner stretched over its 12-candle EMA sells half into strength once,
-// after which late adds stop (no time remains to recover a late drawdown). A late fallback probe
-// guarantees at least one filled trade (the prize-eligibility bar).
+// stronger flat asset, a soft drawdown breaker (entries and adds block beyond a drawdown bar;
+// strong ignition may override) and a hard breaker (flatten beyond a deeper bar, cool down, then
+// re-enter at reduced size), a losing-streak breaker, volatility-target entry scaling, and an
+// end-of-window hold that keeps winners to the close-sale while still allowing strong-score
+// adds — except that late in the window a winner stretched over its 12-candle EMA sells half
+// into strength once, after which late adds stop (no time remains to recover a late drawdown).
+// A late fallback probe guarantees at least one filled trade (the prize-eligibility bar).
 //
-// The bot mirrors the ledger's exact integer accounting (fills at the next candle's open, 0.3% fee,
-// percent-of-holdings sizing, pending-order cash reservation) so its internal equity estimate tracks
-// the official one. Everything is deterministic: no randomness, no clock, no network, no imports.
-// Money math is BigInt; indicators use ordinary double arithmetic on the same inputs every run, so
-// two runs decide identically. Any unexpected internal error answers hold for that line instead of
-// crashing, and the process exits 0 when stdin closes.
+// The bot mirrors the ledger's exact integer accounting (fills at the next candle's open, 0.3%
+// fee, percent-of-holdings sizing, pending-order cash reservation) so its internal equity
+// estimate tracks the official one. Everything is deterministic: no randomness, no clock, no
+// network, no imports. Money math is BigInt; indicators use ordinary double arithmetic on the
+// same inputs every run, so two runs decide identically. Any unexpected internal error answers
+// hold for that line instead of crashing, and the process exits 0 when stdin closes.
 
 const P = 10n ** 12n; // pBTC per BTC; also quantity units per whole asset unit
 const STEP_MS = 15 * 60_000;
@@ -72,19 +72,22 @@ function pyRound(x: number): number {
   return f % 2 === 0 ? f : f + 1;
 }
 
-// --- strategy parameters (chosen on a broad plateau, see STRATEGY.md) ---
+// --- strategy parameters (chosen on broad plateaus, see STRATEGY.md) ---
 const PR = {
   warmup: 20,
-  ign_r4: 0.0095, ign_r12: 0.004, ign_breadth: 2, ign_score: 0.8,
-  strong_r4: 0.012, strong_r12: 0.005,
+  ign_r4: 0.008, ign_r12: 0.003, ign_breadth: 2, ign_score: 0.8,
+  strong_r4: 0.010, strong_r12: 0.004,
   ign_own_r4: 0.015, ign_prev_r4: 0.003,
   trend_score: 2.0, trend_r12: 0.008, trend_er: 0.45, trend_avg12: 0.004, trend_persist: 2,
-  w_soft: 0.3, target_ign: 0.99, target_trend: 0.75, cap_asset: 0.55,
+  w_soft: 0.1, w_power: 0.75, leader_boost: 2.2, sc_r32_w: 0.0,
+  target_ign: 0.99, target_trend: 0.75, cap_asset: 0.55,
   er_avg_min: 0.28, min_weight: 0.18,
-  ign_stage: 0.30, trend_stage: 0.25, reclaim_size: 0.30,
-  dip_on: 1, dip_vol_mult: 2.2, dip_gain: 0.022, dip_age: 24, dip_stop: 0.011,
-  vol_ref: 0.0035,
-  trail_mult: 4.0, trail_min: 0.020, trail_max: 0.026,
+  ign_stage: 0.30, trend_stage: 0.25, reclaim_size: 0.30, add_cap: 40,
+  dip_on: 1, dip_vol_mult: 2.2, dip_gain: 0.026, dip_age: 24, dip_stop: 0.013,
+  dip_budget: 0.80, dip_exp_cap: 0.65, dip_depth_floor: 0.010, dip_dd_block: 0.005,
+  dip_sc_floor: -1.6, dip_touch_gain: 0.014,
+  vol_ref: 0.0035, vt_ref: 0.0032,
+  trail_mult: 3.5, trail_min: 0.017, trail_max: 0.026,
   pp_gain: 0.07, pp_trail: 0.015,
   hard_stop: 0.025, shock1: -0.018, shock2: -0.026, shock_full: -0.032,
   roll_gain: 0.012, roll_score: 0.65, roll_r12: 0.016,
@@ -252,7 +255,12 @@ class Bot {
   }
   score(s: AssetState): number {
     const v = this.vol(s);
-    return 0.55 * (this.ret(s, 12) / (v * Math.sqrt(12))) + 0.45 * (this.ret(s, 4) / (v * 2));
+    const w32 = PR.sc_r32_w;
+    return (
+      (0.55 - w32 * 0.55) * (this.ret(s, 12) / (v * Math.sqrt(12))) +
+      (0.45 - w32 * 0.45) * (this.ret(s, 4) / (v * 2)) +
+      w32 * (this.ret(s, 32) / (v * Math.sqrt(32)))
+    );
   }
 
   snapshot(): void {
@@ -280,13 +288,13 @@ class Bot {
   targetWeights(regimeTarget: number): Map<string, number> {
     const raw = new Map<string, number>();
     for (const [a, x] of this.prev) {
-      raw.set(a, Math.pow(Math.max(x.score - PR.w_soft, 0), 0.75) * Math.sqrt(PR.vol_ref / Math.max(x.vol, 1e-4)));
+      raw.set(a, Math.pow(Math.max(x.score - PR.w_soft, 0), PR.w_power) * Math.sqrt(PR.vol_ref / Math.max(x.vol, 1e-4)));
     }
     if (raw.size > 0) {
       let lead = '';
       let best = -Infinity;
       for (const [a, v] of raw) if (v > best) { best = v; lead = a; }
-      raw.set(lead, (raw.get(lead) as number) * 1.5);
+      raw.set(lead, (raw.get(lead) as number) * PR.leader_boost);
     }
     let tot = 0;
     for (const v of raw.values()) tot += v;
@@ -317,7 +325,7 @@ class Bot {
     for (const x of this.assets.values()) if (x.closes.length >= 25) vols.push(this.vol(x));
     if (vols.length > 0) {
       const mv = vols.reduce((a, b) => a + b, 0) / vols.length;
-      if (mv > 0.004) size = Math.max(20, Math.trunc((size * 0.004) / mv)); // vol-target: shrink entries when the tape is wild
+      if (mv > PR.vt_ref) size = Math.max(20, Math.trunc((size * PR.vt_ref) / mv)); // vol-target: shrink entries when the tape is wild
     }
     size = Math.max(20, Math.min(100, Math.trunc(size)));
     const e = this.equity();
@@ -463,11 +471,10 @@ class Bot {
     }
     if (s.mode === 'probe_ign' && this.strongIgnition()) s.mode = 'ign';
     if (endHold) {
-      // Late-window extension trim: in the last 20 steps there is no time to recover a
-      // drawdown, so a winning position (gain > 5%) stretched more than 1.2% above its
-      // 12-candle EMA sells half into strength, once per position. After any position
-      // has trimmed, late adds stop portfolio-wide: re-levering into another asset
-      // would undo the de-risking the trim just bought.
+      // Late-window extension trim: late in the window there is no time to recover a drawdown,
+      // so a winning position stretched above its 12-candle EMA sells half into strength, once
+      // per position. After any position has trimmed, late adds stop portfolio-wide: re-levering
+      // into another asset would undo the de-risking the trim just bought.
       if (
         this.step >= PR.late_from && !s.lateTrimmed && gain > PR.late_ext_gain &&
         cf > (s.ema12 as number) * (1 + PR.late_ext)
@@ -482,7 +489,7 @@ class Bot {
         const tw = target.get(asset) ?? 0;
         const cw = this.weight(s);
         if (tw - cw >= 0.05) {
-          const dec = this.tryBuy(s, t, Math.min(28, pyRound((tw - cw) * 100)));
+          const dec = this.tryBuy(s, t, Math.min(PR.add_cap, pyRound((tw - cw) * 100)));
           if (dec !== null) {
             s.adds += 1;
             s.lastAdd = this.step;
@@ -494,9 +501,9 @@ class Bot {
     }
     let trail = Math.min(Math.max(PR.trail_mult * v, PR.trail_min), PR.trail_max);
     if (s.probe) trail = 0.012;
-    // profit-protect: a position whose peak gain exceeds 7% gets a tighter first-stage
-    // trail (1.5%), so a large winner that rolls over locks in half early instead of
-    // riding the full 2.0-2.6% band down; the deeper full-exit band tightens with it.
+    // profit-protect: a position whose peak gain is large gets a tighter first-stage trail, so
+    // a big winner that rolls over locks in half early instead of riding the full band down;
+    // the deeper full-exit band tightens with it.
     if (gainPeak > PR.pp_gain) trail = Math.min(trail, PR.pp_trail);
     if (cf < s.peak * (1 - trail - 0.012)) return this.sellAll(s, t, asset);
     if (cf < s.peak * (1 - trail) && (sc < 0.5 || this.ret(s, 4) < -0.002)) {
@@ -576,7 +583,7 @@ class Bot {
       let softBlock = dd > PR.breaker_soft && !(gain > 0.015 && sc > 1.2);
       if (this.step < this.streakUntil && !(gain > 0.015 && sc > 1.2)) softBlock = true;
       if (!softBlock && confirmed && tw - cw >= 0.05 && cf > s.entryClose * 0.998 && s.adds < 5) {
-        let addSize = Math.min(28, pyRound((tw - cw) * 100));
+        let addSize = Math.min(PR.add_cap, pyRound((tw - cw) * 100));
         if (tw - cw >= 0.15 && sc > 1.2) addSize = Math.max(addSize, 25);
         const eNow = this.equity();
         const availNow = this.btc - this.reserved();
@@ -696,7 +703,7 @@ class Bot {
     void asset;
     if (this.step < s.cooldownUntil) return null;
     if (!this.rangeRegime(s)) return null;
-    if (this.exposure() >= 0.55) return null;
+    if (this.exposure() >= PR.dip_exp_cap) return null;
     const eq = this.equity();
     let dipExp = 0;
     for (const x of this.assets.values()) {
@@ -705,13 +712,13 @@ class Bot {
         dipExp += Number(x.pending.amt) / Number(eq);
       }
     }
-    if (dipExp >= 0.55) return null;
+    if (dipExp >= PR.dip_exp_cap) return null;
     const avg12 = this.prevMarket[1];
     if (avg12 < -0.016) return null; // market in freefall: no dip-buying
     const v = this.vol(s);
     if (v > 0.006) return null; // high-vol chop: dip-buying whipsaws, stand aside
     const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
-    if (depth >= Math.max(0.01, PR.dip_vol_mult * v)) {
+    if (depth >= Math.max(PR.dip_depth_floor, PR.dip_vol_mult * v)) {
       s.dipArmedUntil = this.step + 3;
       s.dipArmedDepth = Math.max(this.step <= s.dipArmedUntil ? s.dipArmedDepth : 0, depth);
     }
@@ -723,13 +730,13 @@ class Bot {
       r1 > 0.002 ||
       (depth >= 0.014 && this.ret(s, 2) >= -0.004);
     if (!paused) return null; // still falling: wait for the pause
-    if (this.score(s) < -1.2) return null;
+    if (this.score(s) < PR.dip_sc_floor) return null;
     if (depth < 0.01 && this.score(s) <= -0.3) return null; // stale bounce: momentum still falling
-    let size = s.dipArmedDepth >= 0.018 ? 45 : s.dipArmedDepth >= 0.012 ? 40 : s.dipArmedDepth >= 0.01 ? 35 : 30;
-    size = Math.min(size, Math.trunc((0.7 - dipExp) * 100));
+    let size = s.dipArmedDepth >= 0.018 ? 55 : s.dipArmedDepth >= 0.012 ? 50 : s.dipArmedDepth >= 0.01 ? 45 : 40;
+    size = Math.min(size, Math.trunc((PR.dip_budget - dipExp) * 100));
     if (size < 20) return null;
     const ddNow = this.eqPeak > 0 ? (this.eqPeak - Number(eq)) / this.eqPeak : 0;
-    if (ddNow > 0.005 && s.dipArmedDepth < 0.018) return null;
+    if (ddNow > PR.dip_dd_block && s.dipArmedDepth < 0.018) return null;
     const dec = this.tryBuy(s, t, size);
     if (dec !== null) {
       s.mode = 'dip';
@@ -777,7 +784,7 @@ class Bot {
       (age >= 40 || (age >= PR.dip_age && depth < 0.008 && gain <= 0)) &&
       sc <= 1.0 &&
       !(sc > 0.3 && this.ret(s, 4) > 0);
-    if (gain >= PR.dip_gain || timeExit || (gain > 0.012 && cf >= this.sma(s, 32) * 0.999)) {
+    if (gain >= PR.dip_gain || timeExit || (gain > PR.dip_touch_gain && cf >= this.sma(s, 32) * 0.999)) {
       return this.sellAll(s, t, asset);
     }
     if (this.prevMarket[1] < -0.016) return this.sellAll(s, t, asset);
