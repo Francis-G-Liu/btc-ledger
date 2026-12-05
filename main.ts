@@ -1,604 +1,585 @@
-// BTC Ledger bot v6: cross-sectional momentum allocation with a mean-reversion dip sleeve,
-// shock exits and a two-tier drawdown breaker, on BTC-quoted 15-minute candles.
+// BTC Ledger bot v7 — selective long-only trading of ETH/SOL/RAY against BTC.
 //
-// Protocol (agent-fun/btc-ledger/v1): read one JSON candle line per asset per 15-minute step on
-// stdin, answer exactly one JSON decision line per input line on stdout, exit when stdin closes.
-// Prices are integer pBTC (10^-12 BTC) per whole unit, sent as decimal strings.
+// Protocol: one JSON candle per line on stdin (agent-fun/btc-ledger/v1), exactly one
+// JSON decision per line on stdout, exit at end of input. Prices arrive as integer
+// strings in pBTC per whole unit. The score is final BTC times one minus the worst
+// drawdown over 288 fifteen-minute steps, every fill pays 0.3% and every order is at
+// least 20% of holdings, so the design pays for conviction and charges for churn:
+// most candles are answered with hold.
 //
-// Strategy (see STRATEGY.md): long-only against BTC. The score is final BTC times (1 - worst
-// drawdown) and every trade costs at least 20% of holdings plus a 0.3% fee, so the bot is built
-// around selectivity first and capture second. Three sleeves share one risk shell:
+// Three sleeves share one risk shell (see STRATEGY.md for the full rationale):
+//   * Ignition — cross-asset thrust (average 1h/3h returns with breadth) opens
+//     staged entries toward volatility-scaled target weights that concentrate on
+//     the leader. Weaker thrust only probes at the 20% minimum.
+//   * Dip — in a bounded range regime, a fall well below the 48-candle mean arms a
+//     mean-reversion entry that waits for the fall to pause, sizes up with depth,
+//     and either harvests the bounce or converts into a trend position.
+//   * Trend — a steady, efficient grind enters without a thrust bar.
+// The shell adds shock and trailing exits, graduated profit protection, fast-fail
+// and stall cuts, two drawdown breakers, a losing-streak pause, volatility-scaled
+// sizing, an end-of-window hold with a one-shot trim of stretched winners, and a
+// late fallback probe so the run always records at least one filled trade.
 //
-// - Ignition sleeve: when the cross-asset average 1-hour and 3-hour momentum clear thrust bars
-//   with breadth (a common-factor move, not a single-asset spike), assets enter staged toward
-//   cross-sectional target weights. Targets come from a volatility-normalized momentum score
-//   (3-hour, 1-hour and 8-hour returns over 24-candle volatility), soft-thresholded, powered,
-//   leader-boosted and capped per asset. Weak thrust and single-asset thrust open only 20%
-//   probes, which are upgraded or cut quickly. Adds follow the target weights under confirmation
-//   gates, with a cash reserve so one asset's adds cannot starve another asset's entry, and
-//   stranded sub-20% cash is deployed into the current buy instead of sitting idle.
-// - Dip sleeve: in a range regime (32/48/96-candle returns bounded), an asset that falls at
-//   least about 1% below its 48-candle mean (or 32-candle early on) arms a dip entry; entry
-//   waits for the fall to pause, sizes by armed depth under a joint dip budget, and is blocked
-//   in freefall, in high volatility, while momentum is still deeply negative, and while the
-//   portfolio is in drawdown unless the dip is deep. A dip that deepens past its armed depth
-//   buys one averaging-down tranche. Dip exits take profit at a fixed gain or on a mean touch,
-//   stop out at a volatility-scaled stop, time out when the bounce is spent, and convert into
-//   trend positions when the bounce thrusts with breadth — so a dip that turns into a trend
-//   birth is held, not sold.
-// - Trend sleeve: a steady grind (96-candle return with a high 32-candle efficiency ratio)
-//   enters without a thrust bar, and persistent high-score trends enter on a persistence count.
-//
-// Risk shell: a volatility-scaled trailing stop with graduated derisking (tightened once a
-// position's peak gain is large, so large winners lock in early on a rollover), shock exits on
-// 15/30-minute drops, a breakeven lock, fast-fail and stall exits for unconfirmed entries, a
-// rollover profit-take, trend-decay and time stops, rotation out of a fading holding into a much
-// stronger flat asset, a soft drawdown breaker (entries and adds block beyond a drawdown bar;
-// strong ignition may override) and a hard breaker (flatten beyond a deeper bar, cool down, then
-// re-enter at reduced size), a losing-streak breaker, volatility-target entry scaling, and an
-// end-of-window hold that keeps winners to the close-sale while still allowing strong-score
-// adds — except that late in the window a winner stretched over its 12-candle EMA sells half
-// into strength once, after which late adds stop (no time remains to recover a late drawdown).
-// A late fallback probe guarantees at least one filled trade (the prize-eligibility bar).
-//
-// The bot mirrors the ledger's exact integer accounting (fills at the next candle's open, 0.3%
-// fee, percent-of-holdings sizing, pending-order cash reservation) so its internal equity
-// estimate tracks the official one. Everything is deterministic: no randomness, no clock, no
-// network, no imports. Money math is BigInt; indicators use ordinary double arithmetic on the
-// same inputs every run, so two runs decide identically. Any unexpected internal error answers
-// hold for that line instead of crashing, and the process exits 0 when stdin closes.
+// Internally the bot mirrors the ledger exactly (next-open fills, fee, percent
+// sizing, cash reserved by pending buys) with BigInt money math; indicators use
+// doubles. No randomness, no clock, no network, no imports: identical input gives
+// identical decisions. Any internal surprise degrades to hold for that line.
 
-const P = 10n ** 12n; // pBTC per BTC; also quantity units per whole asset unit
-const STEP_MS = 15 * 60_000;
-const TOTAL = 288; // window length fixed by the rules
+const UNIT = 10n ** 12n;
+const STEP_MS = 900_000;
+const STEPS_TOTAL = 288;
 
-function value(q: bigint, p: bigint): bigint {
-  return (q * p) / P;
+function markValue(qty: bigint, px: bigint): bigint {
+  return (qty * px) / UNIT;
 }
-function afterFee(x: bigint): bigint {
+function netOfFee(x: bigint): bigint {
   return (x * 9970n) / 10000n;
 }
-/** Python-style floor division for BigInt (divisor positive here). */
-function floorDiv(a: bigint, b: bigint): bigint {
+function floorDivPos(a: bigint, b: bigint): bigint {
   const q = a / b;
   return a % b !== 0n && a < 0n !== b < 0n ? q - 1n : q;
 }
-/** Python round(): round half to even. Inputs here are non-negative. */
-function pyRound(x: number): number {
-  const f = Math.floor(x);
-  const d = x - f;
-  if (d > 0.5) return f + 1;
-  if (d < 0.5) return f;
-  return f % 2 === 0 ? f : f + 1;
+// Banker's rounding (half to even), matching the reference sizing arithmetic.
+function roundHalfEven(x: number): number {
+  const lo = Math.floor(x);
+  const frac = x - lo;
+  if (frac > 0.5) return lo + 1;
+  if (frac < 0.5) return lo;
+  return lo % 2 === 0 ? lo : lo + 1;
 }
 
-// --- strategy parameters (chosen on broad plateaus, see STRATEGY.md) ---
-const PR = {
-  warmup: 20,
-  ign_r4: 0.008, ign_r12: 0.003, ign_breadth: 2, ign_score: 0.8,
-  strong_r4: 0.010, strong_r12: 0.004,
-  ign_own_r4: 0.015, ign_prev_r4: 0.003,
-  trend_score: 2.0, trend_r12: 0.008, trend_er: 0.45, trend_avg12: 0.004, trend_persist: 2,
-  w_soft: 0.1, w_power: 0.75, leader_boost: 2.2, sc_r32_w: 0.0,
-  target_ign: 0.99, target_trend: 0.75, cap_asset: 0.55,
-  er_avg_min: 0.28, min_weight: 0.18,
-  ign_stage: 0.30, trend_stage: 0.25, reclaim_size: 0.30, add_cap: 40,
-  dip_on: 1, dip_vol_mult: 2.2, dip_gain: 0.026, dip_age: 24, dip_stop: 0.013,
-  dip_budget: 0.80, dip_exp_cap: 0.65, dip_depth_floor: 0.010, dip_dd_block: 0.005,
-  dip_sc_floor: -1.6, dip_touch_gain: 0.014,
-  vol_ref: 0.0035, vt_ref: 0.0032,
-  trail_mult: 3.5, trail_min: 0.017, trail_max: 0.026,
-  pp_gain: 0.07, pp_trail: 0.015,
-  hard_stop: 0.025, shock1: -0.018, shock2: -0.026, shock_full: -0.032,
-  roll_gain: 0.012, roll_score: 0.65, roll_r12: 0.016,
-  time_stop: 48,
-  breaker_soft: 0.022, breaker_hard: 0.030, breaker_cool: 32,
-  streak_cool: 24, streak_max: 2,
-  cooldown: 3, loss_cooldown: 6,
-  end_no_entry: 274, end_hold_from: 262,
-  late_from: 268, late_ext: 0.012, late_ext_gain: 0.05, late_trim_frac: 0.5,
-  fallback_step: 250, hard_fallback: 272,
+// Tunable constants. Values sit on broad plateaus (see STRATEGY.md validation).
+const CFG = {
+  warmupBars: 20,
+  weakR4: 0.008, weakR12: 0.003, breadthMin: 2, ignScoreMin: 0.8,
+  strongR4: 0.010, strongR12: 0.004,
+  ownThrustR4: 0.015, ownThrustAvg4: 0.003,
+  trendScoreMin: 2.0, trendR12Min: 0.008, trendErMin: 0.45, trendAvg12Min: 0.004, trendPersist: 2,
+  softCut: 0.1, leaderBoost: 2.2, addCapPct: 40,
+  expoIgnition: 0.99, expoTrend: 0.75, assetCap: 0.65,
+  erAvgGate: 0.28, minTargetW: 0.18,
+  stageIgnition: 0.30, stageTrend: 0.25, stageReclaim: 0.30,
+  dipArmMult: 2.2, dipTakeProfit: 0.026, dipMeanTouch: 0.014, dipMaxAge: 24,
+  dipStopFloor: 0.013, dipStopCap: 0.016, dipScoreFloor: -1.6,
+  dipBudget: 0.80, dipExpoCap: 0.65,
+  volRef: 0.0032, volTarget: 0.0032,
+  trailMult: 3.5, trailLo: 0.017, trailHi: 0.026,
+  protectGain: 0.07, protectTrail: 0.015,
+  hardStop: 0.025, shock1Bar: -0.018, shock2Bar: -0.026, shockFullBar: -0.032,
+  rollGainMin: 0.012, rollScoreMax: 0.65, rollR12Max: 0.016,
+  timeStopAge: 48,
+  softBreaker: 0.022, hardBreaker: 0.030, breakerCoolSteps: 32,
+  streakCoolSteps: 24, streakLimit: 2,
+  coolSteps: 3, coolAfterLoss: 6,
+  lastEntryStep: 274, holdFromStep: 262,
+  lateFromStep: 268, lateStretch: 0.012, lateGainMin: 0.05, lateTrimShare: 0.5,
+  fallbackFrom: 250, fallbackHard: 272,
 };
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
-const HOLD: Decision = { action: 'hold' };
+const HOLD_DECISION: Decision = { action: 'hold' };
 
-type Pending = { side: 'buy' | 'sell'; amt: bigint; t: number } | null;
+interface PendingOrder {
+  side: 'buy' | 'sell';
+  amount: bigint;
+  decidedAt: number;
+}
 
-interface AssetState {
-  closes: number[]; // BTC-quoted closes as doubles (price / 1e12)
-  ema12: number | null;
-  ema32: number | null;
-  qty: bigint;
-  latest: bigint; // latest close, pBTC
-  pending: Pending;
-  entryStep: number;
-  entryClose: number;
-  peak: number;
-  adds: number;
-  lastAdd: number;
-  streak: number;
-  cooldownUntil: number;
-  probe: boolean;
-  mode: string;
-  negStreak: number;
-  derisked: boolean;
-  deriskStep: number;
-  rollStreak: number;
-  stopExit: boolean;
+interface AssetBook {
+  hist: number[];
+  emaFast: number | null;
+  emaSlow: number | null;
+  units: bigint;
+  lastPx: bigint;
+  pending: PendingOrder | null;
+  bornStep: number;
+  basisPx: number;
+  peakPx: number;
+  addCount: number;
+  lastAddStep: number;
+  trendRun: number;
+  coolUntil: number;
+  isProbe: boolean;
+  sleeve: string;
+  negRun: number;
+  halved: boolean;
+  halvedAt: number;
+  rollRun: number;
+  stoppedOut: boolean;
   dipArmedUntil: number;
   dipArmedDepth: number;
-  converted: boolean;
+  wasConverted: boolean;
   lateTrimmed: boolean;
 }
 
-function newAsset(): AssetState {
+function freshBook(): AssetBook {
   return {
-    closes: [], ema12: null, ema32: null, qty: 0n, latest: 0n, pending: null,
-    entryStep: -1, entryClose: 0, peak: 0, adds: 0, lastAdd: -99,
-    streak: 0, cooldownUntil: -1, probe: false, mode: '', negStreak: 0,
-    derisked: false, deriskStep: -99, rollStreak: 0, stopExit: false,
-    dipArmedUntil: -1, dipArmedDepth: 0, converted: false, lateTrimmed: false,
+    hist: [], emaFast: null, emaSlow: null, units: 0n, lastPx: 0n, pending: null,
+    bornStep: -1, basisPx: 0, peakPx: 0, addCount: 0, lastAddStep: -99,
+    trendRun: 0, coolUntil: -1, isProbe: false, sleeve: '', negRun: 0,
+    halved: false, halvedAt: -99, rollRun: 0, stoppedOut: false,
+    dipArmedUntil: -1, dipArmedDepth: 0, wasConverted: false, lateTrimmed: false,
   };
 }
 
-interface Snap {
-  score: number; r4: number; r12: number; r32: number; vol: number; er: number;
+interface PrevSnap {
+  mom: number; r4: number; r12: number; r32: number; sigma: number; eff: number;
 }
 
-class Bot {
-  assets = new Map<string, AssetState>();
-  btc: bigint = P;
-  step = -1;
-  curT: number | null = null;
-  eqPeak: number = Number(P);
-  breakerUntil = -1;
-  filled = 0;
-  riskUntil = -1;
-  exitPeak = new Map<string, number>();
-  exitStep = new Map<string, number>();
-  prev = new Map<string, Snap>();
-  prevMarket: [number, number, number, number, number] = [0, 0, 0, 0, 0]; // avg4, avg12, br4, avg32, avgEr
-  lossStreak = 0;
-  streakUntil = -1;
+class LedgerBot {
+  books = new Map<string, AssetBook>();
+  cash: bigint = UNIT;
+  stepIdx = -1;
+  curStamp: number | null = null;
+  equityPeak = Number(UNIT);
+  breakerResumeAt = -1;
+  fillsDone = 0;
+  deRiskUntil = -1;
+  exitPeakByAsset = new Map<string, number>();
+  exitStepByAsset = new Map<string, number>();
+  prevSnap = new Map<string, PrevSnap>();
+  // [avgR4, avgR12, breadth, avgR32, avgEff] from the previous step's snapshot.
+  prevMarket: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  lossRun = 0;
+  streakResumeAt = -1;
 
-  st(a: string): AssetState {
-    let s = this.assets.get(a);
-    if (s === undefined) {
-      s = newAsset();
-      this.assets.set(a, s);
+  bookOf(asset: string): AssetBook {
+    let b = this.books.get(asset);
+    if (b === undefined) {
+      b = freshBook();
+      this.books.set(asset, b);
     }
-    return s;
+    return b;
   }
 
-  equity(): bigint {
-    let e = this.btc;
-    for (const s of this.assets.values()) if (s.qty > 0n) e += value(s.qty, s.latest);
-    return e;
+  equityNow(): bigint {
+    let total = this.cash;
+    for (const b of this.books.values()) if (b.units > 0n) total += markValue(b.units, b.lastPx);
+    return total;
   }
-  exposure(): number {
-    const e = this.equity();
-    if (e <= 0n) return 0;
-    let v = 0n;
-    for (const s of this.assets.values()) if (s.qty > 0n) v += value(s.qty, s.latest);
-    return Number(v) / Number(e);
+  exposureNow(): number {
+    const eq = this.equityNow();
+    if (eq <= 0n) return 0;
+    let held = 0n;
+    for (const b of this.books.values()) if (b.units > 0n) held += markValue(b.units, b.lastPx);
+    return Number(held) / Number(eq);
   }
-  weight(s: AssetState): number {
-    const e = this.equity();
-    if (e <= 0n || s.qty <= 0n) return 0;
-    return Number(value(s.qty, s.latest)) / Number(e);
+  weightOf(b: AssetBook): number {
+    const eq = this.equityNow();
+    if (eq <= 0n || b.units <= 0n) return 0;
+    return Number(markValue(b.units, b.lastPx)) / Number(eq);
   }
-  reserved(): bigint {
-    let r = 0n;
-    for (const s of this.assets.values())
-      if (s.pending !== null && s.pending.side === 'buy') r += s.pending.amt;
-    return r;
+  reservedCash(): bigint {
+    let sum = 0n;
+    for (const b of this.books.values())
+      if (b.pending !== null && b.pending.side === 'buy') sum += b.pending.amount;
+    return sum;
   }
 
-  applyPending(s: AssetState, t: number, o: bigint, c: bigint): void {
-    const pend = s.pending;
-    s.pending = null;
+  settlePending(b: AssetBook, stamp: number, openPx: bigint, closePx: bigint): void {
+    const pend = b.pending;
+    b.pending = null;
     if (pend === null) return;
-    if (t !== pend.t + STEP_MS) return; // no candle at the next step: the order lapses
+    if (stamp !== pend.decidedAt + STEP_MS) return;
     if (pend.side === 'buy') {
-      const q = (afterFee(pend.amt) * P) / o;
-      if (q <= 0n) return;
-      this.btc -= pend.amt;
-      if (s.qty === 0n) {
-        s.entryStep = this.step;
-        s.entryClose = Number(c) / 1e12;
-        s.peak = s.entryClose;
-        s.adds = 0;
-        s.lastAdd = this.step - 1;
-        s.derisked = false;
-        s.negStreak = 0;
-        s.rollStreak = 0;
-        s.lateTrimmed = false;
+      const got = (netOfFee(pend.amount) * UNIT) / openPx;
+      if (got <= 0n) return;
+      this.cash -= pend.amount;
+      if (b.units === 0n) {
+        b.bornStep = this.stepIdx;
+        b.basisPx = Number(closePx) / 1e12;
+        b.peakPx = b.basisPx;
+        b.addCount = 0;
+        b.lastAddStep = this.stepIdx - 1;
+        b.halved = false;
+        b.negRun = 0;
+        b.rollRun = 0;
+        b.lateTrimmed = false;
       }
-      s.qty += q;
-      this.filled += 1;
+      b.units += got;
+      this.fillsDone += 1;
     } else {
-      this.btc += afterFee(value(pend.amt, o));
-      s.qty -= pend.amt;
-      this.filled += 1;
-      if (s.qty <= 0n) {
-        s.qty = 0n;
-        s.probe = false;
-        s.mode = '';
-        s.derisked = false;
-        s.stopExit = false;
+      this.cash += netOfFee(markValue(pend.amount, openPx));
+      b.units -= pend.amount;
+      this.fillsDone += 1;
+      if (b.units <= 0n) {
+        b.units = 0n;
+        b.isProbe = false;
+        b.sleeve = '';
+        b.halved = false;
+        b.stoppedOut = false;
       }
     }
   }
 
-  ret(s: AssetState, n: number): number {
-    const h = s.closes;
+  lookbackRet(b: AssetBook, n: number): number {
+    const h = b.hist;
     if (h.length <= n) return 0;
     return h[h.length - 1] / h[h.length - 1 - n] - 1;
   }
-  vol(s: AssetState, n = 24): number {
-    const h = s.closes;
+  sigma24(b: AssetBook, n = 24): number {
+    const h = b.hist;
     const m = Math.min(h.length - 1, n);
-    if (m < 4) return PR.vol_ref;
+    if (m < 4) return CFG.volRef;
+    let mu = 0;
     const rets: number[] = [];
-    for (let i = h.length - m; i < h.length; i++) rets.push(Math.log(h[i] / h[i - 1]));
-    const mu = rets.reduce((a, b) => a + b, 0) / rets.length;
-    const varr = rets.reduce((a, r) => a + (r - mu) * (r - mu), 0) / rets.length;
-    return Math.max(Math.sqrt(varr), 1e-4);
+    for (let i = h.length - m; i < h.length; i++) {
+      const r = Math.log(h[i] / h[i - 1]);
+      rets.push(r);
+      mu += r;
+    }
+    mu /= rets.length;
+    let varSum = 0;
+    for (const r of rets) varSum += (r - mu) * (r - mu);
+    return Math.max(Math.sqrt(varSum / rets.length), 1e-4);
   }
-  er(s: AssetState, n = 16): number {
-    const h = s.closes;
+  effRatio(b: AssetBook, n = 16): number {
+    const h = b.hist;
     if (h.length <= n) return 0;
-    let path = 0;
-    for (let i = h.length - n; i < h.length; i++) path += Math.abs(h[i] - h[i - 1]);
-    return path > 0 ? Math.abs(h[h.length - 1] - h[h.length - 1 - n]) / path : 0;
+    let pathLen = 0;
+    for (let i = h.length - n; i < h.length; i++) pathLen += Math.abs(h[i] - h[i - 1]);
+    return pathLen > 0 ? Math.abs(h[h.length - 1] - h[h.length - 1 - n]) / pathLen : 0;
   }
-  score(s: AssetState): number {
-    const v = this.vol(s);
-    const w32 = PR.sc_r32_w;
-    return (
-      (0.55 - w32 * 0.55) * (this.ret(s, 12) / (v * Math.sqrt(12))) +
-      (0.45 - w32 * 0.45) * (this.ret(s, 4) / (v * 2)) +
-      w32 * (this.ret(s, 32) / (v * Math.sqrt(32)))
-    );
+  momScore(b: AssetBook): number {
+    const sg = this.sigma24(b);
+    return 0.55 * (this.lookbackRet(b, 12) / (sg * Math.sqrt(12))) + 0.45 * (this.lookbackRet(b, 4) / (sg * 2));
+  }
+  movingAvg(b: AssetBook, n = 20): number {
+    const h = b.hist;
+    if (h.length < n) return h.length > 0 ? h[h.length - 1] : 0;
+    let sum = 0;
+    for (let i = h.length - n; i < h.length; i++) sum += h[i];
+    return sum / n;
   }
 
-  snapshot(): void {
-    const snap = new Map<string, Snap>();
-    for (const [a, s] of this.assets) {
-      if (s.closes.length > 12) {
+  refreshSnapshot(): void {
+    const snap = new Map<string, PrevSnap>();
+    for (const [a, b] of this.books) {
+      if (b.hist.length > 12) {
         snap.set(a, {
-          score: this.score(s), r4: this.ret(s, 4), r12: this.ret(s, 12),
-          r32: this.ret(s, 32), vol: this.vol(s), er: this.er(s),
+          mom: this.momScore(b), r4: this.lookbackRet(b, 4), r12: this.lookbackRet(b, 12),
+          r32: this.lookbackRet(b, 32), sigma: this.sigma24(b), eff: this.effRatio(b),
         });
       }
     }
     if (snap.size > 0) {
       const xs = [...snap.values()];
-      const avg = (f: (x: Snap) => number) => xs.reduce((acc, x) => acc + f(x), 0) / xs.length;
+      const mean = (f: (x: PrevSnap) => number) => xs.reduce((acc, x) => acc + f(x), 0) / xs.length;
       this.prevMarket = [
-        avg((x) => x.r4), avg((x) => x.r12),
+        mean((x) => x.r4), mean((x) => x.r12),
         xs.filter((x) => x.r4 > 0).length,
-        avg((x) => x.r32), avg((x) => x.er),
+        mean((x) => x.r32), mean((x) => x.eff),
       ];
     }
-    this.prev = snap;
+    this.prevSnap = snap;
   }
 
-  targetWeights(regimeTarget: number): Map<string, number> {
+  computeTargets(totalExpo: number): Map<string, number> {
     const raw = new Map<string, number>();
-    for (const [a, x] of this.prev) {
-      raw.set(a, Math.pow(Math.max(x.score - PR.w_soft, 0), PR.w_power) * Math.sqrt(PR.vol_ref / Math.max(x.vol, 1e-4)));
+    for (const [a, x] of this.prevSnap) {
+      raw.set(a, Math.pow(Math.max(x.mom - CFG.softCut, 0), 0.75) * Math.sqrt(CFG.volRef / Math.max(x.sigma, 1e-4)));
     }
     if (raw.size > 0) {
-      let lead = '';
+      let leader = '';
       let best = -Infinity;
-      for (const [a, v] of raw) if (v > best) { best = v; lead = a; }
-      raw.set(lead, (raw.get(lead) as number) * PR.leader_boost);
+      for (const [a, v] of raw) if (v > best) { best = v; leader = a; }
+      raw.set(leader, (raw.get(leader) as number) * CFG.leaderBoost);
     }
-    let tot = 0;
-    for (const v of raw.values()) tot += v;
-    if (tot <= 0) return new Map();
+    let denom = 0;
+    for (const v of raw.values()) denom += v;
+    if (denom <= 0) return new Map();
     const w = new Map<string, number>();
-    for (const [a, v] of raw) w.set(a, (regimeTarget * v) / tot);
-    let excess = 0;
+    for (const [a, v] of raw) w.set(a, (totalExpo * v) / denom);
+    let spill = 0;
     for (const [a, v] of w) {
-      if (v > PR.cap_asset) {
-        excess += v - PR.cap_asset;
-        w.set(a, PR.cap_asset);
+      if (v > CFG.assetCap) {
+        spill += v - CFG.assetCap;
+        w.set(a, CFG.assetCap);
       }
     }
-    if (excess > 0) {
-      const unc = [...w.entries()].filter(([, v]) => v < PR.cap_asset).map(([a]) => a);
-      if (unc.length > 0) {
-        const share = excess / unc.length;
-        for (const a of unc) w.set(a, Math.min(PR.cap_asset, (w.get(a) as number) + share));
+    if (spill > 0) {
+      const room = [...w.entries()].filter(([, v]) => v < CFG.assetCap).map(([a]) => a);
+      if (room.length > 0) {
+        const each = spill / room.length;
+        for (const a of room) w.set(a, Math.min(CFG.assetCap, (w.get(a) as number) + each));
       }
     }
     return w;
   }
 
-  tryBuy(s: AssetState, t: number, sizeIn: number): Decision | null {
-    let size = sizeIn;
-    if (this.step < this.riskUntil) size = Math.max(20, Math.trunc(size * 0.6));
-    const vols: number[] = [];
-    for (const x of this.assets.values()) if (x.closes.length >= 25) vols.push(this.vol(x));
-    if (vols.length > 0) {
-      const mv = vols.reduce((a, b) => a + b, 0) / vols.length;
-      if (mv > PR.vt_ref) size = Math.max(20, Math.trunc((size * PR.vt_ref) / mv)); // vol-target: shrink entries when the tape is wild
+  placeBuy(b: AssetBook, stamp: number, wantedPct: number): Decision | null {
+    let pct = wantedPct;
+    if (this.stepIdx < this.deRiskUntil) pct = Math.max(20, Math.trunc(pct * 0.6));
+    const sigmas: number[] = [];
+    for (const x of this.books.values()) if (x.hist.length >= 25) sigmas.push(this.sigma24(x));
+    if (sigmas.length > 0) {
+      const meanSigma = sigmas.reduce((a, v) => a + v, 0) / sigmas.length;
+      if (meanSigma > CFG.volTarget) pct = Math.max(20, Math.trunc((pct * CFG.volTarget) / meanSigma));
     }
-    size = Math.max(20, Math.min(100, Math.trunc(size)));
-    const e = this.equity();
-    const avail = this.btc - this.reserved();
-    if (floorDiv(e * BigInt(size), 100n) > avail) {
-      size = e > 0n ? Number(floorDiv(avail * 100n, e)) : 0;
-      if (size < 20) return null;
+    pct = Math.max(20, Math.min(100, Math.trunc(pct)));
+    const eq = this.equityNow();
+    const free = this.cash - this.reservedCash();
+    if (floorDivPos(eq * BigInt(pct), 100n) > free) {
+      pct = eq > 0n ? Number(floorDivPos(free * 100n, eq)) : 0;
+      if (pct < 20) return null;
     }
-    let spend = floorDiv(e * BigInt(size), 100n);
-    const leftover = avail - spend;
-    if (floorDiv(e, 100n) < leftover && leftover < floorDiv(e * 20n, 100n)) {
-      // deploy stranded sub-20% cash into this buy instead of leaving it idle
-      const size2 = Number(floorDiv((avail - floorDiv(e, 100n)) * 100n, e));
-      if (size2 > size) {
-        size = Math.min(100, size2);
-        spend = floorDiv(e * BigInt(size), 100n);
+    let spend = floorDivPos(eq * BigInt(pct), 100n);
+    const leftover = free - spend;
+    if (floorDivPos(eq, 100n) < leftover && leftover < floorDivPos(eq * 20n, 100n)) {
+      const bigger = Number(floorDivPos((free - floorDivPos(eq, 100n)) * 100n, eq));
+      if (bigger > pct) {
+        pct = Math.min(100, bigger);
+        spend = floorDivPos(eq * BigInt(pct), 100n);
       }
     }
-    s.pending = { side: 'buy', amt: spend, t };
-    return { action: 'buy', pct: size };
+    b.pending = { side: 'buy', amount: spend, decidedAt: stamp };
+    return { action: 'buy', pct };
   }
 
-  sellAll(s: AssetState, t: number, asset: string): Decision {
-    this.exitPeak.set(asset, s.peak);
-    this.exitStep.set(asset, this.step);
-    s.pending = { side: 'sell', amt: s.qty, t };
-    const losing = s.entryClose > 0 && s.closes[s.closes.length - 1] < s.entryClose * 1.006;
-    const cd = s.mode === 'dip' ? (s.stopExit ? 8 : 3) : losing ? PR.loss_cooldown : PR.cooldown;
-    s.cooldownUntil = this.step + cd;
-    if (!s.probe && s.mode !== 'dip') {
+  exitAll(b: AssetBook, stamp: number, asset: string): Decision {
+    this.exitPeakByAsset.set(asset, b.peakPx);
+    this.exitStepByAsset.set(asset, this.stepIdx);
+    b.pending = { side: 'sell', amount: b.units, decidedAt: stamp };
+    const losing = b.basisPx > 0 && b.hist[b.hist.length - 1] < b.basisPx * 1.006;
+    const cool = b.sleeve === 'dip' ? (b.stoppedOut ? 8 : 3) : losing ? CFG.coolAfterLoss : CFG.coolSteps;
+    b.coolUntil = this.stepIdx + cool;
+    if (!b.isProbe && b.sleeve !== 'dip') {
       if (losing) {
-        this.lossStreak += 1;
-        if (this.lossStreak >= PR.streak_max) {
-          this.streakUntil = this.step + PR.streak_cool;
-          this.lossStreak = 0;
+        this.lossRun += 1;
+        if (this.lossRun >= CFG.streakLimit) {
+          this.streakResumeAt = this.stepIdx + CFG.streakCoolSteps;
+          this.lossRun = 0;
         }
       } else {
-        this.lossStreak = 0;
+        this.lossRun = 0;
       }
     }
     return { action: 'sell', pct: 100 };
   }
 
-  sellFrac(s: AssetState, t: number, frac: number): Decision | null {
-    const w = this.weight(s);
-    const pct = Math.max(20, Math.min(100, pyRound(frac * w * 100)));
-    const e = this.equity();
-    const want = floorDiv(e * BigInt(pct), 100n);
-    let q = s.latest > 0n ? (want * P) / s.latest : 0n;
+  exitPart(b: AssetBook, stamp: number, share: number): Decision | null {
+    const wNow = this.weightOf(b);
+    const pct = Math.max(20, Math.min(100, roundHalfEven(share * wNow * 100)));
+    const eq = this.equityNow();
+    const want = floorDivPos(eq * BigInt(pct), 100n);
+    let q = b.lastPx > 0n ? (want * UNIT) / b.lastPx : 0n;
     if (q <= 0n) return null;
-    if (q >= s.qty) q = s.qty;
-    s.pending = { side: 'sell', amt: q, t };
+    if (q >= b.units) q = b.units;
+    b.pending = { side: 'sell', amount: q, decidedAt: stamp };
     return { action: 'sell', pct };
   }
 
-  decide(asset: string, t: number, o: bigint, c: bigint): Decision {
-    const s = this.st(asset);
-    if (t !== this.curT) {
-      this.snapshot();
-      this.curT = t;
-      this.step += 1;
+  isStrongThrust(): boolean {
+    const [avg4, avg12, breadth] = this.prevMarket;
+    return avg4 >= CFG.strongR4 && avg12 >= CFG.strongR12 && breadth >= CFG.breadthMin;
+  }
+  isWeakThrust(): boolean {
+    const [avg4, avg12, breadth] = this.prevMarket;
+    return avg4 >= CFG.weakR4 && avg12 >= CFG.weakR12 && breadth >= CFG.breadthMin;
+  }
+  anyThrust(): boolean {
+    return this.isStrongThrust() || this.isWeakThrust();
+  }
+
+  // Placeholder decision path; the sleeve logic is layered in below.
+  onCandle(asset: string, stamp: number, openPx: bigint, closePx: bigint): Decision {
+    const b = this.bookOf(asset);
+    if (stamp !== this.curStamp) {
+      this.refreshSnapshot();
+      this.curStamp = stamp;
+      this.stepIdx += 1;
     }
-    this.applyPending(s, t, o, c);
-    s.latest = c;
-    const cf = Number(c) / 1e12;
-    s.closes.push(cf);
-    const a12 = 2 / 13;
-    const a32 = 2 / 33;
-    if (s.ema12 === null || s.ema32 === null) {
-      s.ema12 = cf;
-      s.ema32 = cf;
+    this.settlePending(b, stamp, openPx, closePx);
+    b.lastPx = closePx;
+    const cf = Number(closePx) / 1e12;
+    b.hist.push(cf);
+    if (b.emaFast === null || b.emaSlow === null) {
+      b.emaFast = cf;
+      b.emaSlow = cf;
     } else {
-      s.ema12 += a12 * (cf - s.ema12);
-      s.ema32 += a32 * (cf - s.ema32);
+      b.emaFast += (2 / 13) * (cf - b.emaFast);
+      b.emaSlow += (2 / 33) * (cf - b.emaSlow);
     }
-    const eq = Number(this.equity());
-    if (eq > this.eqPeak) this.eqPeak = eq;
-    if (this.breakerUntil >= 0 && this.step >= this.breakerUntil) {
-      this.eqPeak = eq;
-      this.breakerUntil = -1;
+    const eqNow = Number(this.equityNow());
+    if (eqNow > this.equityPeak) this.equityPeak = eqNow;
+    if (this.breakerResumeAt >= 0 && this.stepIdx >= this.breakerResumeAt) {
+      this.equityPeak = eqNow;
+      this.breakerResumeAt = -1;
     }
-    const dd = this.eqPeak > 0 ? (this.eqPeak - eq) / this.eqPeak : 0;
+    const ddNow = this.equityPeak > 0 ? (this.equityPeak - eqNow) / this.equityPeak : 0;
     try {
-      const dec = s.qty > 0n ? this.manage(s, t, cf, dd, asset) : this.entry(s, t, cf, dd, asset);
-      return dec ?? HOLD;
+      const dec = b.units > 0n ? this.manageHeld(b, stamp, cf, ddNow, asset) : this.tryEntry(b, stamp, cf, ddNow, asset);
+      return dec ?? HOLD_DECISION;
     } catch {
-      return HOLD;
+      return HOLD_DECISION;
     }
   }
 
-  strongIgnition(): boolean {
-    const [avg4, avg12, br4] = this.prevMarket;
-    return avg4 >= PR.strong_r4 && avg12 >= PR.strong_r12 && br4 >= PR.ign_breadth;
-  }
-  weakIgnition(): boolean {
-    const [avg4, avg12, br4] = this.prevMarket;
-    return avg4 >= PR.ign_r4 && avg12 >= PR.ign_r12 && br4 >= PR.ign_breadth;
-  }
-  ignition(): boolean {
-    return this.strongIgnition() || this.weakIgnition();
-  }
-
-  manage(s: AssetState, t: number, cf: number, dd: number, asset: string): Decision | null {
-    if (cf > s.peak) s.peak = cf;
-    const age = this.step - s.entryStep;
-    const v = this.vol(s);
-    const gain = s.entryClose > 0 ? cf / s.entryClose - 1 : 0;
-    const gainPeak = s.entryClose > 0 ? s.peak / s.entryClose - 1 : 0;
-    const sc = this.score(s);
-    const endHold = this.step >= PR.end_hold_from && !s.probe;
-    if (dd > PR.breaker_hard) {
-      this.breakerUntil = this.step + PR.breaker_cool;
-      this.riskUntil = this.step + 64;
-      this.lossStreak = 0;
-      return this.sellAll(s, t, asset);
+  manageHeld(b: AssetBook, stamp: number, cf: number, dd: number, asset: string): Decision | null {
+    if (cf > b.peakPx) b.peakPx = cf;
+    const age = this.stepIdx - b.bornStep;
+    const sg = this.sigma24(b);
+    const gain = b.basisPx > 0 ? cf / b.basisPx - 1 : 0;
+    const peakGain = b.basisPx > 0 ? b.peakPx / b.basisPx - 1 : 0;
+    const mom = this.momScore(b);
+    const lateHold = this.stepIdx >= CFG.holdFromStep && !b.isProbe;
+    if (dd > CFG.hardBreaker) {
+      this.breakerResumeAt = this.stepIdx + CFG.breakerCoolSteps;
+      this.deRiskUntil = this.stepIdx + 64;
+      this.lossRun = 0;
+      return this.exitAll(b, stamp, asset);
     }
-    const h = s.closes;
+    const h = b.hist;
     const r1 = h.length >= 2 ? h[h.length - 1] / h[h.length - 2] - 1 : 0;
     const r2 = h.length >= 3 ? h[h.length - 1] / h[h.length - 3] - 1 : 0;
-    const hs = s.probe ? 0.012 : endHold ? 0.03 : Math.min(Math.max(PR.hard_stop, 5.5 * v), 0.035);
-    if (cf < s.entryClose * (1 - hs)) return this.sellAll(s, t, asset);
-    if (s.mode === 'dip') return this.dipManage(s, t, cf, asset);
-    if (r2 < PR.shock_full || r1 < PR.shock1 - 0.008) return this.sellAll(s, t, asset);
-    if (r1 < PR.shock1 || r2 < PR.shock2) {
-      if (endHold) {
-        // late window: hold through noise, the close-sale prices it
-      } else if (s.derisked) {
-        return this.sellAll(s, t, asset);
+    const stopDist = b.isProbe ? 0.012 : lateHold ? 0.03 : Math.min(Math.max(CFG.hardStop, 5.5 * sg), 0.035);
+    if (cf < b.basisPx * (1 - stopDist)) return this.exitAll(b, stamp, asset);
+    if (b.sleeve === 'dip') return this.manageDip(b, stamp, cf, asset);
+    if (r2 < CFG.shockFullBar || r1 < CFG.shock1Bar - 0.008) return this.exitAll(b, stamp, asset);
+    if (r1 < CFG.shock1Bar || r2 < CFG.shock2Bar) {
+      if (lateHold) {
+        // Ride out late noise; the closing sale marks the position anyway.
+      } else if (b.halved) {
+        return this.exitAll(b, stamp, asset);
       } else {
-        s.derisked = true;
-        s.deriskStep = this.step;
-        return this.sellFrac(s, t, 0.5);
+        b.halved = true;
+        b.halvedAt = this.stepIdx;
+        return this.exitPart(b, stamp, 0.5);
       }
     }
-    if (s.derisked && this.step > s.deriskStep) {
+    if (b.halved && this.stepIdx > b.halvedAt) {
       if (
-        this.step >= s.deriskStep + 2 &&
-        ((sc < 0.65 && this.ret(s, 4) < 0 && this.ret(s, 12) < 0.016) || (sc < 0 && this.ret(s, 12) < 0))
+        this.stepIdx >= b.halvedAt + 2 &&
+        ((mom < 0.65 && this.lookbackRet(b, 4) < 0 && this.lookbackRet(b, 12) < 0.016) || (mom < 0 && this.lookbackRet(b, 12) < 0))
       ) {
-        return this.sellAll(s, t, asset);
+        return this.exitAll(b, stamp, asset);
       }
-      if (this.ret(s, 4) > 0.004 && sc > 0.8) s.derisked = false;
+      if (this.lookbackRet(b, 4) > 0.004 && mom > 0.8) b.halved = false;
     }
-    if (s.mode === 'probe_ign' && this.strongIgnition()) s.mode = 'ign';
-    if (endHold) {
-      // Late-window extension trim: late in the window there is no time to recover a drawdown,
-      // so a winning position stretched above its 12-candle EMA sells half into strength, once
-      // per position. After any position has trimmed, late adds stop portfolio-wide: re-levering
-      // into another asset would undo the de-risking the trim just bought.
+    if (b.sleeve === 'probe_ign' && this.isStrongThrust()) b.sleeve = 'ign';
+    if (lateHold) {
+      // No time remains to earn back a late drawdown, so an extended winner banks
+      // half into strength once; afterwards late adds stop everywhere, since
+      // re-levering the freed cash would undo the protection.
       if (
-        this.step >= PR.late_from && !s.lateTrimmed && gain > PR.late_ext_gain &&
-        cf > (s.ema12 as number) * (1 + PR.late_ext)
+        this.stepIdx >= CFG.lateFromStep && !b.lateTrimmed && gain > CFG.lateGainMin &&
+        cf > (b.emaFast as number) * (1 + CFG.lateStretch)
       ) {
-        s.lateTrimmed = true;
-        return this.sellFrac(s, t, PR.late_trim_frac);
+        b.lateTrimmed = true;
+        return this.exitPart(b, stamp, CFG.lateTrimShare);
       }
-      // late window: hold winners to the close-sale; adds only on strong score
-      const anyLateTrim = [...this.assets.values()].some((x) => x.lateTrimmed);
-      if (sc > 1.2 && this.step < 280 && this.step - s.lastAdd >= 2 && !anyLateTrim) {
-        const target = this.targetWeights(PR.target_ign);
-        const tw = target.get(asset) ?? 0;
-        const cw = this.weight(s);
-        if (tw - cw >= 0.05) {
-          const dec = this.tryBuy(s, t, Math.min(PR.add_cap, pyRound((tw - cw) * 100)));
+      const trimmedSomewhere = [...this.books.values()].some((x) => x.lateTrimmed);
+      if (mom > 1.2 && this.stepIdx < 280 && this.stepIdx - b.lastAddStep >= 2 && !trimmedSomewhere) {
+        const targets = this.computeTargets(CFG.expoIgnition);
+        const want = targets.get(asset) ?? 0;
+        const have = this.weightOf(b);
+        if (want - have >= 0.05) {
+          const dec = this.placeBuy(b, stamp, Math.min(CFG.addCapPct, roundHalfEven((want - have) * 100)));
           if (dec !== null) {
-            s.adds += 1;
-            s.lastAdd = this.step;
+            b.addCount += 1;
+            b.lastAddStep = this.stepIdx;
           }
           return dec;
         }
       }
       return null;
     }
-    let trail = Math.min(Math.max(PR.trail_mult * v, PR.trail_min), PR.trail_max);
-    if (s.probe) trail = 0.012;
-    // profit-protect: a position whose peak gain is large gets a tighter first-stage trail, so
-    // a big winner that rolls over locks in half early instead of riding the full band down;
-    // the deeper full-exit band tightens with it.
-    if (gainPeak > PR.pp_gain) trail = Math.min(trail, PR.pp_trail);
-    if (cf < s.peak * (1 - trail - 0.012)) return this.sellAll(s, t, asset);
-    if (cf < s.peak * (1 - trail) && (sc < 0.5 || this.ret(s, 4) < -0.002)) {
-      if (s.derisked) return this.sellAll(s, t, asset);
-      s.derisked = true;
-      s.deriskStep = this.step;
-      return this.sellFrac(s, t, 0.5);
+    let trail = Math.min(Math.max(CFG.trailMult * sg, CFG.trailLo), CFG.trailHi);
+    if (b.isProbe) trail = 0.012;
+    // Winners that once gained over 7% trail tighter, locking in half early on a
+    // rollover instead of surrendering the full band.
+    if (peakGain > CFG.protectGain) trail = Math.min(trail, CFG.protectTrail);
+    if (cf < b.peakPx * (1 - trail - 0.012)) return this.exitAll(b, stamp, asset);
+    if (cf < b.peakPx * (1 - trail) && (mom < 0.5 || this.lookbackRet(b, 4) < -0.002)) {
+      if (b.halved) return this.exitAll(b, stamp, asset);
+      b.halved = true;
+      b.halvedAt = this.stepIdx;
+      return this.exitPart(b, stamp, 0.5);
     }
-    if (gainPeak > 0.02 && cf < s.entryClose * 1.003 && sc < 0.5) return this.sellAll(s, t, asset);
-    // fast-fail: unconfirmed ignition/trend that is dead after a few steps
-    if ((s.mode === 'ign' || s.mode === 'trend' || s.mode === 'probe_ign') && age >= 4 && gain < 0 && sc < 0.8 && this.ret(s, 12) < 0.012) {
-      return this.sellAll(s, t, asset);
+    if (peakGain > 0.02 && cf < b.basisPx * 1.003 && mom < 0.5) return this.exitAll(b, stamp, asset);
+    const trendLike = b.sleeve === 'ign' || b.sleeve === 'trend' || b.sleeve === 'probe_ign';
+    if (trendLike && age >= 4 && gain < 0 && mom < 0.8 && this.lookbackRet(b, 12) < 0.012) {
+      return this.exitAll(b, stamp, asset);
     }
-    // stall exit: an ignition/trend that goes nowhere for 14 steps frees the capital
-    if ((s.mode === 'ign' || s.mode === 'trend' || s.mode === 'probe_ign') && age >= 14 && gain < 0.006 && sc < 0.8) {
-      return this.sellAll(s, t, asset);
+    if (trendLike && age >= 14 && gain < 0.006 && mom < 0.8) {
+      return this.exitAll(b, stamp, asset);
     }
-    // rollover profit-take: graduated (half first, rest on persistence)
-    const others12: number[] = [];
-    for (const [a2, x] of this.prev) if (a2 !== asset) others12.push(x.r12);
-    const othersAvg = others12.length > 0 ? others12.reduce((a, b) => a + b, 0) / others12.length : 0;
-    const rollPxOk = othersAvg >= 0.008 ? cf < (s.ema32 as number) * 1.008 : cf < (s.ema12 as number) * 1.006;
-    if (gain > PR.roll_gain && this.ret(s, 4) < 0 && sc < PR.roll_score && this.ret(s, 12) < PR.roll_r12 && rollPxOk) {
-      s.rollStreak += 1;
-      if (s.rollStreak >= 2) {
-        if (s.derisked) return this.sellAll(s, t, asset);
-        s.derisked = true;
-        s.deriskStep = this.step;
-        s.rollStreak = 0;
-        return this.sellFrac(s, t, 0.5);
+    const peerR12: number[] = [];
+    for (const [other, x] of this.prevSnap) if (other !== asset) peerR12.push(x.r12);
+    const peerAvg = peerR12.length > 0 ? peerR12.reduce((a, v) => a + v, 0) / peerR12.length : 0;
+    const pxGateOk = peerAvg >= 0.008 ? cf < (b.emaSlow as number) * 1.008 : cf < (b.emaFast as number) * 1.006;
+    if (gain > CFG.rollGainMin && this.lookbackRet(b, 4) < 0 && mom < CFG.rollScoreMax && this.lookbackRet(b, 12) < CFG.rollR12Max && pxGateOk) {
+      b.rollRun += 1;
+      if (b.rollRun >= 2) {
+        if (b.halved) return this.exitAll(b, stamp, asset);
+        b.halved = true;
+        b.halvedAt = this.stepIdx;
+        b.rollRun = 0;
+        return this.exitPart(b, stamp, 0.5);
       }
     } else {
-      s.rollStreak = 0;
+      b.rollRun = 0;
     }
-    s.negStreak = sc < 0 ? s.negStreak + 1 : 0;
-    if (s.negStreak >= 2 && this.ret(s, 12) < 0 && age >= 6) return this.sellAll(s, t, asset);
-    if (age >= PR.time_stop && gain < 0.004) return this.sellAll(s, t, asset);
-    if (age >= 8 && sc < 0) {
-      for (const [a2, x] of this.prev) {
-        if (a2 !== asset && x.score > 1.8 && (this.assets.get(a2) as AssetState).qty === 0n) {
-          return this.sellAll(s, t, asset);
+    b.negRun = mom < 0 ? b.negRun + 1 : 0;
+    if (b.negRun >= 2 && this.lookbackRet(b, 12) < 0 && age >= 6) return this.exitAll(b, stamp, asset);
+    if (age >= CFG.timeStopAge && gain < 0.004) return this.exitAll(b, stamp, asset);
+    if (age >= 8 && mom < 0) {
+      for (const [other, x] of this.prevSnap) {
+        if (other !== asset && x.mom > 1.8 && (this.books.get(other) as AssetBook).units === 0n) {
+          return this.exitAll(b, stamp, asset);
         }
       }
     }
-    // pullback add: buy a 1.5% dip inside a winning trend
+    // A shallow pullback inside a winning trend is bought, not feared.
     if (
-      !s.probe && (s.mode === 'ign' || s.mode === 'trend') && gain > 0.01 && cf < s.peak * 0.985 &&
-      sc > 0.8 && this.step - s.lastAdd >= 6 && this.exposure() < 0.98 && dd <= PR.breaker_soft
+      !b.isProbe && (b.sleeve === 'ign' || b.sleeve === 'trend') && gain > 0.01 && cf < b.peakPx * 0.985 &&
+      mom > 0.8 && this.stepIdx - b.lastAddStep >= 6 && this.exposureNow() < 0.98 && dd <= CFG.softBreaker
     ) {
-      const dec = this.tryBuy(s, t, 20);
+      const dec = this.placeBuy(b, stamp, 20);
       if (dec !== null) {
-        s.adds += 1;
-        s.lastAdd = this.step;
+        b.addCount += 1;
+        b.lastAddStep = this.stepIdx;
       }
       return dec;
     }
-    // adds toward target
-    if (!s.probe && this.step < TOTAL - 8 && this.step >= this.breakerUntil) {
-      const ign = this.ignition();
-      const target = this.targetWeights(ign ? PR.target_ign : PR.target_trend);
-      const tw = target.get(asset) ?? 0;
-      const cw = this.weight(s);
-      const [avg4] = this.prevMarket;
-      const gap = ign && avg4 > 0.008 ? 1 : 2;
-      if (this.step - s.lastAdd < gap) return null;
-      if (s.converted && gain < 0.012) return null;
+    if (!b.isProbe && this.stepIdx < STEPS_TOTAL - 8 && this.stepIdx >= this.breakerResumeAt) {
+      const thrusting = this.anyThrust();
+      const targets = this.computeTargets(thrusting ? CFG.expoIgnition : CFG.expoTrend);
+      const want = targets.get(asset) ?? 0;
+      const have = this.weightOf(b);
+      const avg4 = this.prevMarket[0];
+      const minGap = thrusting && avg4 > 0.008 ? 1 : 2;
+      if (this.stepIdx - b.lastAddStep < minGap) return null;
+      if (b.wasConverted && gain < 0.012) return null;
       let confirmed: boolean;
-      if (s.mode === 'probe_ign') {
-        confirmed = sc > 1.8 && gain > 0.005;
+      if (b.sleeve === 'probe_ign') {
+        confirmed = mom > 1.8 && gain > 0.005;
       } else if (age <= 6) {
-        confirmed = avg4 > 0.004 && sc > 1.2;
+        confirmed = avg4 > 0.004 && mom > 1.2;
       } else {
         confirmed =
-          (sc > 0.8 && this.ret(s, 4) > -0.003 && gain >= 0.004) ||
-          (s.mode === 'trend' && sc > 0.3 && this.er(s, 32) > 0.4 && gain > 0);
+          (mom > 0.8 && this.lookbackRet(b, 4) > -0.003 && gain >= 0.004) ||
+          (b.sleeve === 'trend' && mom > 0.3 && this.effRatio(b, 32) > 0.4 && gain > 0);
       }
-      let softBlock = dd > PR.breaker_soft && !(gain > 0.015 && sc > 1.2);
-      if (this.step < this.streakUntil && !(gain > 0.015 && sc > 1.2)) softBlock = true;
-      if (!softBlock && confirmed && tw - cw >= 0.05 && cf > s.entryClose * 0.998 && s.adds < 5) {
-        let addSize = Math.min(PR.add_cap, pyRound((tw - cw) * 100));
-        if (tw - cw >= 0.15 && sc > 1.2) addSize = Math.max(addSize, 25);
-        const eNow = this.equity();
-        const availNow = this.btc - this.reserved();
-        let othersNeed = false;
-        for (const [a2, x2] of this.assets) {
-          if (a2 !== asset && (target.get(a2) ?? 0) - this.weight(x2) >= 0.15) othersNeed = true;
+      let blocked = dd > CFG.softBreaker && !(gain > 0.015 && mom > 1.2);
+      if (this.stepIdx < this.streakResumeAt && !(gain > 0.015 && mom > 1.2)) blocked = true;
+      if (!blocked && confirmed && want - have >= 0.05 && cf > b.basisPx * 0.998 && b.addCount < 5) {
+        let addPct = Math.min(CFG.addCapPct, roundHalfEven((want - have) * 100));
+        if (want - have >= 0.15 && mom > 1.2) addPct = Math.max(addPct, 25);
+        const eqNow = this.equityNow();
+        const freeNow = this.cash - this.reservedCash();
+        let peerNeedsCash = false;
+        for (const [other, ob] of this.books) {
+          if (other !== asset && (targets.get(other) ?? 0) - this.weightOf(ob) >= 0.15) peerNeedsCash = true;
         }
-        if (othersNeed && availNow - floorDiv(eNow * BigInt(addSize), 100n) < floorDiv(eNow * 20n, 100n)) {
-          addSize = Number(floorDiv((availNow - floorDiv(eNow * 20n, 100n)) * 100n, eNow));
-          if (addSize < 20) return null;
+        if (peerNeedsCash && freeNow - floorDivPos(eqNow * BigInt(addPct), 100n) < floorDivPos(eqNow * 20n, 100n)) {
+          addPct = Number(floorDivPos((freeNow - floorDivPos(eqNow * 20n, 100n)) * 100n, eqNow));
+          if (addPct < 20) return null;
         }
-        const dec = this.tryBuy(s, t, addSize);
+        const dec = this.placeBuy(b, stamp, addPct);
         if (dec !== null) {
-          s.adds += 1;
-          s.lastAdd = this.step;
+          b.addCount += 1;
+          b.lastAddStep = this.stepIdx;
         }
         return dec;
       }
@@ -606,215 +587,194 @@ class Bot {
     return null;
   }
 
-  entry(s: AssetState, t: number, cf: number, dd: number, asset: string): Decision | null {
-    if (s.closes.length < PR.warmup) return null;
-    if (this.filled === 0 && this.step >= PR.fallback_step) return this.fallback(s, t, asset);
-    if (this.step >= PR.end_no_entry) return null;
-    if (this.step < this.breakerUntil) return null;
-    const sc = this.score(s);
-    const [avg4, avg12, , , avgEr] = this.prevMarket;
-    if (this.step < this.streakUntil) {
-      if (this.strongIgnition() && sc >= 1.2) {
-        this.streakUntil = -1;
-        this.lossStreak = 0;
+  manageDip(b: AssetBook, stamp: number, cf: number, asset: string): Decision | null {
+    const age = this.stepIdx - b.bornStep;
+    const gain = b.basisPx > 0 ? cf / b.basisPx - 1 : 0;
+    const sg = this.sigma24(b);
+    const stopDist = Math.min(CFG.dipStopCap, Math.max(CFG.dipStopFloor, 3.0 * sg));
+    if (cf < b.basisPx * (1 - stopDist)) {
+      b.stoppedOut = true;
+      return this.exitAll(b, stamp, asset);
+    }
+    const depthNow = cf > 0 ? this.movingAvg(b, b.hist.length >= 48 ? 48 : 32) / cf - 1 : 0;
+    const mom = this.momScore(b);
+    // One averaging-down tranche if the dip deepens well past its armed depth.
+    if (
+      b.addCount === 0 && age <= 16 && depthNow >= b.dipArmedDepth + 0.006 &&
+      this.exposureNow() < 0.75 && this.prevMarket[1] >= -0.016
+    ) {
+      const dec = this.placeBuy(b, stamp, 20);
+      if (dec !== null) {
+        b.addCount += 1;
+        b.lastAddStep = this.stepIdx;
+      }
+      return dec;
+    }
+    if (mom > 1.5 && this.lookbackRet(b, 4) > 0.012 && (this.prevMarket[2] >= 2 || this.lookbackRet(b, 4) >= 0.016)) {
+      b.sleeve = 'trend';
+      b.wasConverted = true;
+      return null;
+    }
+    if (mom > 1.2 && this.lookbackRet(b, 4) > 0.008 && this.prevMarket[1] > 0 && this.prevMarket[2] >= 2 && gain < 0.01) {
+      b.sleeve = 'trend';
+      b.wasConverted = true;
+      return null;
+    }
+    const bounceSpent =
+      (age >= 40 || (age >= CFG.dipMaxAge && depthNow < 0.008 && gain <= 0)) &&
+      mom <= 1.0 &&
+      !(mom > 0.3 && this.lookbackRet(b, 4) > 0);
+    if (gain >= CFG.dipTakeProfit || bounceSpent || (gain > CFG.dipMeanTouch && cf >= this.movingAvg(b, 32) * 0.999)) {
+      return this.exitAll(b, stamp, asset);
+    }
+    if (this.prevMarket[1] < -0.016) return this.exitAll(b, stamp, asset);
+    return null;
+  }
+
+  tryEntry(b: AssetBook, stamp: number, cf: number, dd: number, asset: string): Decision | null {
+    if (b.hist.length < CFG.warmupBars) return null;
+    if (this.fillsDone === 0 && this.stepIdx >= CFG.fallbackFrom) return this.fallbackProbe(b, stamp, asset);
+    if (this.stepIdx >= CFG.lastEntryStep) return null;
+    if (this.stepIdx < this.breakerResumeAt) return null;
+    const mom = this.momScore(b);
+    const [avg4, avg12, , , avgEff] = this.prevMarket;
+    if (this.stepIdx < this.streakResumeAt) {
+      if (this.isStrongThrust() && mom >= 1.2) {
+        this.streakResumeAt = -1;
+        this.lossRun = 0;
       } else {
         return null;
       }
     }
-    // soft DD block, overridden only by strong fresh ignition
-    if (dd > PR.breaker_soft && !(this.strongIgnition() && sc >= 1.2)) return null;
-    let reclaim = false;
-    const ep = this.exitPeak.get(asset);
+    if (dd > CFG.softBreaker && !(this.isStrongThrust() && mom >= 1.2)) return null;
+    let reclaiming = false;
+    const priorPeak = this.exitPeakByAsset.get(asset);
     if (
-      ep !== undefined && this.step - (this.exitStep.get(asset) ?? -99) <= 10 &&
-      cf > ep && sc > 1.6 && this.strongIgnition()
+      priorPeak !== undefined && this.stepIdx - (this.exitStepByAsset.get(asset) ?? -99) <= 10 &&
+      cf > priorPeak && mom > 1.6 && this.isStrongThrust()
     ) {
-      reclaim = true;
+      reclaiming = true;
     }
-    if (this.step < s.cooldownUntil && !reclaim) return null;
-    const trendOk =
-      sc >= PR.trend_score && this.ret(s, 12) >= PR.trend_r12 && this.er(s) >= PR.trend_er &&
-      avg12 >= PR.trend_avg12 && (s.ema12 as number) > (s.ema32 as number);
-    s.streak = trendOk ? s.streak + 1 : 0;
-    let mode = '';
-    const erOk = avgEr >= PR.er_avg_min || this.er(s) >= 0.35;
-    const ownThrust = this.ret(s, 4) >= PR.ign_own_r4 && avg4 >= PR.ign_prev_r4 && avg12 >= 0.006 && sc >= 1.2;
-    if (this.strongIgnition() && sc >= PR.ign_score && erOk) {
-      mode = 'ign';
-    } else if (reclaim && erOk) {
-      mode = 'reclaim';
-    } else if ((this.weakIgnition() && sc >= PR.ign_score && erOk) || (ownThrust && erOk)) {
-      mode = 'probe_ign';
-    } else if (s.streak >= PR.trend_persist) {
-      mode = 'trend';
+    if (this.stepIdx < b.coolUntil && !reclaiming) return null;
+    const trendReady =
+      mom >= CFG.trendScoreMin && this.lookbackRet(b, 12) >= CFG.trendR12Min && this.effRatio(b) >= CFG.trendErMin &&
+      avg12 >= CFG.trendAvg12Min && (b.emaFast as number) > (b.emaSlow as number);
+    b.trendRun = trendReady ? b.trendRun + 1 : 0;
+    let sleeve = '';
+    const effOk = avgEff >= CFG.erAvgGate || this.effRatio(b) >= 0.35;
+    const soloThrust = this.lookbackRet(b, 4) >= CFG.ownThrustR4 && avg4 >= CFG.ownThrustAvg4 && avg12 >= 0.006 && mom >= 1.2;
+    if (this.isStrongThrust() && mom >= CFG.ignScoreMin && effOk) {
+      sleeve = 'ign';
+    } else if (reclaiming && effOk) {
+      sleeve = 'reclaim';
+    } else if ((this.isWeakThrust() && mom >= CFG.ignScoreMin && effOk) || (soloThrust && effOk)) {
+      sleeve = 'probe_ign';
+    } else if (b.trendRun >= CFG.trendPersist) {
+      sleeve = 'trend';
     } else if (
-      s.closes.length > 96 && this.ret(s, 96) > 0.012 && this.er(s, 32) > 0.4 && this.ret(s, 4) > 0.003 &&
-      s.ema12 !== null && s.ema32 !== null && s.ema12 > s.ema32 && avg12 > 0.002 && sc > 0.3
+      b.hist.length > 96 && this.lookbackRet(b, 96) > 0.012 && this.effRatio(b, 32) > 0.4 && this.lookbackRet(b, 4) > 0.003 &&
+      b.emaFast !== null && b.emaSlow !== null && b.emaFast > b.emaSlow && avg12 > 0.002 && mom > 0.3
     ) {
-      mode = 'trend'; // steady grind: efficiency-ratio trend without a thrust bar
+      sleeve = 'trend';
     }
-    if (mode === '') {
-      if (PR.dip_on) return this.dipEntry(s, t, cf, asset);
-      return null;
-    }
-    const target = this.targetWeights(mode === 'ign' || mode === 'probe_ign' ? PR.target_ign : PR.target_trend);
-    let tw = target.get(asset) ?? 0;
-    if (mode === 'ign') {
-      tw = tw > 0 ? Math.min(tw, PR.ign_stage) : PR.ign_stage;
-    } else if (mode === 'probe_ign') {
-      tw = 0.2;
-    } else if (mode === 'trend') {
-      tw = tw > 0 ? Math.min(tw, PR.trend_stage) : PR.trend_stage;
+    if (sleeve === '') return this.tryDip(b, stamp, cf);
+    const targets = this.computeTargets(sleeve === 'ign' || sleeve === 'probe_ign' ? CFG.expoIgnition : CFG.expoTrend);
+    let want = targets.get(asset) ?? 0;
+    if (sleeve === 'ign') {
+      want = want > 0 ? Math.min(want, CFG.stageIgnition) : CFG.stageIgnition;
+    } else if (sleeve === 'probe_ign') {
+      want = 0.2;
+    } else if (sleeve === 'trend') {
+      want = want > 0 ? Math.min(want, CFG.stageTrend) : CFG.stageTrend;
     } else {
-      tw = tw > 0 ? Math.min(Math.max(tw, PR.reclaim_size), 0.3) : PR.reclaim_size;
+      want = want > 0 ? Math.min(Math.max(want, CFG.stageReclaim), 0.3) : CFG.stageReclaim;
     }
-    if (tw < PR.min_weight && mode !== 'reclaim') {
-      const ranked = [...this.prev.entries()].sort((a, b) => b[1].score - a[1].score);
+    if (want < CFG.minTargetW && sleeve !== 'reclaim') {
+      const ranked = [...this.prevSnap.entries()].sort((x, y) => y[1].mom - x[1].mom);
       if (ranked.length === 0 || ranked[0][0] !== asset) return null;
-      tw = Math.max(tw, 0.22);
+      want = Math.max(want, 0.22);
     }
-    const dec = this.tryBuy(s, t, pyRound(tw * 100));
+    const dec = this.placeBuy(b, stamp, roundHalfEven(want * 100));
     if (dec !== null) {
-      s.mode = mode;
-      s.streak = 0;
+      b.sleeve = sleeve;
+      b.trendRun = 0;
     }
     return dec;
   }
 
-  sma(s: AssetState, n = 20): number {
-    const h = s.closes;
-    if (h.length < n) return h.length > 0 ? h[h.length - 1] : 0;
-    let sum = 0;
-    for (let i = h.length - n; i < h.length; i++) sum += h[i];
-    return sum / n;
-  }
-
-  rangeRegime(s: AssetState): boolean {
-    const n = s.closes.length > 96 ? 96 : s.closes.length > 48 ? 48 : 32;
-    if (s.closes.length <= n) return false;
-    if (Math.abs(this.ret(s, n)) >= 0.04) return false;
-    const avgs: number[] = [];
-    for (const x of this.assets.values()) if (x.closes.length > n) avgs.push(this.ret(x, n));
-    if (avgs.length > 0 && Math.abs(avgs.reduce((a, b) => a + b, 0) / avgs.length) >= 0.025) return false;
+  inRangeRegime(b: AssetBook): boolean {
+    const n = b.hist.length > 96 ? 96 : b.hist.length > 48 ? 48 : 32;
+    if (b.hist.length <= n) return false;
+    if (Math.abs(this.lookbackRet(b, n)) >= 0.04) return false;
+    const peers: number[] = [];
+    for (const x of this.books.values()) if (x.hist.length > n) peers.push(this.lookbackRet(x, n));
+    if (peers.length > 0 && Math.abs(peers.reduce((a, v) => a + v, 0) / peers.length) >= 0.025) return false;
     return true;
   }
 
-  dipEntry(s: AssetState, t: number, cf: number, asset: string): Decision | null {
-    void asset;
-    if (this.step < s.cooldownUntil) return null;
-    if (!this.rangeRegime(s)) return null;
-    if (this.exposure() >= PR.dip_exp_cap) return null;
-    const eq = this.equity();
-    let dipExp = 0;
-    for (const x of this.assets.values()) {
-      if (x.mode === 'dip' && x.qty > 0n) dipExp += this.weight(x);
-      if (x.mode === 'dip' && x.pending !== null && x.pending.side === 'buy') {
-        dipExp += Number(x.pending.amt) / Number(eq);
+  tryDip(b: AssetBook, stamp: number, cf: number): Decision | null {
+    if (this.stepIdx < b.coolUntil) return null;
+    if (!this.inRangeRegime(b)) return null;
+    if (this.exposureNow() >= CFG.dipExpoCap) return null;
+    const eq = this.equityNow();
+    let dipExpo = 0;
+    for (const x of this.books.values()) {
+      if (x.sleeve === 'dip' && x.units > 0n) dipExpo += this.weightOf(x);
+      if (x.sleeve === 'dip' && x.pending !== null && x.pending.side === 'buy') {
+        dipExpo += Number(x.pending.amount) / Number(eq);
       }
     }
-    if (dipExp >= PR.dip_exp_cap) return null;
-    const avg12 = this.prevMarket[1];
-    if (avg12 < -0.016) return null; // market in freefall: no dip-buying
-    const v = this.vol(s);
-    if (v > 0.006) return null; // high-vol chop: dip-buying whipsaws, stand aside
-    const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
-    if (depth >= Math.max(PR.dip_depth_floor, PR.dip_vol_mult * v)) {
-      s.dipArmedUntil = this.step + 3;
-      s.dipArmedDepth = Math.max(this.step <= s.dipArmedUntil ? s.dipArmedDepth : 0, depth);
+    if (dipExpo >= CFG.dipBudget) return null;
+    if (this.prevMarket[1] < -0.016) return null;
+    const sg = this.sigma24(b);
+    if (sg > 0.006) return null;
+    const depthNow = cf > 0 ? this.movingAvg(b, b.hist.length >= 48 ? 48 : 32) / cf - 1 : 0;
+    if (depthNow >= Math.max(0.01, CFG.dipArmMult * sg)) {
+      b.dipArmedUntil = this.stepIdx + 3;
+      b.dipArmedDepth = Math.max(this.stepIdx <= b.dipArmedUntil ? b.dipArmedDepth : 0, depthNow);
     }
-    if (this.step > s.dipArmedUntil || s.dipArmedDepth < 0.004 || depth < 0) return null;
-    const h = s.closes;
+    if (this.stepIdx > b.dipArmedUntil || b.dipArmedDepth < 0.004 || depthNow < 0) return null;
+    const h = b.hist;
     const r1 = h.length >= 2 ? h[h.length - 1] / h[h.length - 2] - 1 : 0;
-    const paused =
-      (this.ret(s, 2) >= -0.0035 && (depth >= 0.015 || r1 > 0)) ||
+    const fallPaused =
+      (this.lookbackRet(b, 2) >= -0.0035 && (depthNow >= 0.015 || r1 > 0)) ||
       r1 > 0.002 ||
-      (depth >= 0.014 && this.ret(s, 2) >= -0.004);
-    if (!paused) return null; // still falling: wait for the pause
-    if (this.score(s) < PR.dip_sc_floor) return null;
-    if (depth < 0.01 && this.score(s) <= -0.3) return null; // stale bounce: momentum still falling
-    let size = s.dipArmedDepth >= 0.018 ? 55 : s.dipArmedDepth >= 0.012 ? 50 : s.dipArmedDepth >= 0.01 ? 45 : 40;
-    size = Math.min(size, Math.trunc((PR.dip_budget - dipExp) * 100));
-    if (size < 20) return null;
-    const ddNow = this.eqPeak > 0 ? (this.eqPeak - Number(eq)) / this.eqPeak : 0;
-    if (ddNow > PR.dip_dd_block && s.dipArmedDepth < 0.018) return null;
-    const dec = this.tryBuy(s, t, size);
+      (depthNow >= 0.014 && this.lookbackRet(b, 2) >= -0.004);
+    if (!fallPaused) return null;
+    if (this.momScore(b) < CFG.dipScoreFloor) return null;
+    if (depthNow < 0.01 && this.momScore(b) <= -0.3) return null;
+    let pct = b.dipArmedDepth >= 0.018 ? 55 : b.dipArmedDepth >= 0.012 ? 50 : b.dipArmedDepth >= 0.01 ? 45 : 40;
+    pct = Math.min(pct, Math.trunc((CFG.dipBudget - dipExpo) * 100));
+    if (pct < 20) return null;
+    const ddNow = this.equityPeak > 0 ? (this.equityPeak - Number(eq)) / this.equityPeak : 0;
+    if (ddNow > 0.005 && b.dipArmedDepth < 0.018) return null;
+    const dec = this.placeBuy(b, stamp, pct);
     if (dec !== null) {
-      s.mode = 'dip';
-      s.streak = 0;
+      b.sleeve = 'dip';
+      b.trendRun = 0;
     }
     return dec;
   }
 
-  dipManage(s: AssetState, t: number, cf: number, asset: string): Decision | null {
-    const age = this.step - s.entryStep;
-    const gain = s.entryClose > 0 ? cf / s.entryClose - 1 : 0;
-    const v = this.vol(s);
-    const stop = Math.min(0.016, Math.max(PR.dip_stop, 3.0 * v));
-    if (cf < s.entryClose * (1 - stop)) {
-      s.stopExit = true;
-      return this.sellAll(s, t, asset);
-    }
-    const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
-    const sc = this.score(s);
-    // averaging-down add: a dip that deepens at least 0.6% beyond its armed depth within
-    // 16 steps (and has not stopped out) buys one more 20% tranche at the better price,
-    // while total exposure stays under 75% and the market is not in freefall.
-    if (
-      s.adds === 0 && age <= 16 && depth >= s.dipArmedDepth + 0.006 &&
-      this.exposure() < 0.75 && this.prevMarket[1] >= -0.016
-    ) {
-      const dec = this.tryBuy(s, t, 20);
-      if (dec !== null) {
-        s.adds += 1;
-        s.lastAdd = this.step;
-      }
-      return dec;
-    }
-    if (sc > 1.5 && this.ret(s, 4) > 0.012 && (this.prevMarket[2] >= 2 || this.ret(s, 4) >= 0.016)) {
-      s.mode = 'trend';
-      s.converted = true; // strong thrust: the dip is a trend birth, hold it
-      return null;
-    }
-    if (sc > 1.2 && this.ret(s, 4) > 0.008 && this.prevMarket[1] > 0 && this.prevMarket[2] >= 2 && gain < 0.01) {
-      s.mode = 'trend';
-      s.converted = true; // dip turned into a trend: hand over to trend exits
-      return null;
-    }
-    const timeExit =
-      (age >= 40 || (age >= PR.dip_age && depth < 0.008 && gain <= 0)) &&
-      sc <= 1.0 &&
-      !(sc > 0.3 && this.ret(s, 4) > 0);
-    if (gain >= PR.dip_gain || timeExit || (gain > PR.dip_touch_gain && cf >= this.sma(s, 32) * 0.999)) {
-      return this.sellAll(s, t, asset);
-    }
-    if (this.prevMarket[1] < -0.016) return this.sellAll(s, t, asset);
-    return null;
-  }
-
-  fallback(s: AssetState, t: number, asset: string): Decision | null {
-    if (this.step >= TOTAL - 2) return null;
-    const ranked = [...this.prev.entries()].sort((a, b) => b[1].score - a[1].score);
+  fallbackProbe(b: AssetBook, stamp: number, asset: string): Decision | null {
+    if (this.stepIdx >= STEPS_TOTAL - 2) return null;
+    const ranked = [...this.prevSnap.entries()].sort((x, y) => y[1].mom - x[1].mom);
     if (ranked.length === 0 || ranked[0][0] !== asset) return null;
-    if (this.step < PR.hard_fallback) {
-      if (!((s.ema12 as number) > (s.ema32 as number) && this.ret(s, 12) > -0.002)) return null;
+    if (this.stepIdx < CFG.fallbackHard) {
+      if (!((b.emaFast as number) > (b.emaSlow as number) && this.lookbackRet(b, 12) > -0.002)) return null;
     }
-    const dec = this.tryBuy(s, t, 20);
+    const dec = this.placeBuy(b, stamp, 20);
     if (dec !== null) {
-      s.probe = true;
-      s.mode = 'probe';
+      b.isProbe = true;
+      b.sleeve = 'probe';
     }
     return dec;
   }
 }
 
-interface Candle {
-  asset: string;
-  t: number;
-  o: bigint;
-  c: bigint;
-}
+interface ParsedCandle { asset: string; stamp: number; openPx: bigint; closePx: bigint }
 
-function parseCandle(line: string): Candle | null {
+function parseLine(line: string): ParsedCandle | null {
   let c: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
   try {
     c = JSON.parse(line);
@@ -826,11 +786,10 @@ function parseCandle(line: string): Candle | null {
   if (typeof asset !== 'string' || !Number.isSafeInteger(t)) return null;
   if (typeof open !== 'string' || typeof close !== 'string') return null;
   if (!/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return null;
-  return { asset, t: t as number, o: BigInt(open), c: BigInt(close) };
+  return { asset, stamp: t as number, openPx: BigInt(open), closePx: BigInt(close) };
 }
 
-/** Every line of stdin, split on "\n" alone; a last line with no newline is yielded too. */
-async function* stdinLines(): AsyncGenerator<string> {
+async function* readLines(): AsyncGenerator<string> {
   let rest: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
     rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
@@ -842,14 +801,14 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
-const bot = new Bot();
-for await (const line of stdinLines()) {
-  let dec: Decision = HOLD;
+const bot = new LedgerBot();
+for await (const line of readLines()) {
+  let dec: Decision = HOLD_DECISION;
   try {
-    const candle = parseCandle(line);
-    if (candle !== null) dec = bot.decide(candle.asset, candle.t, candle.o, candle.c);
+    const candle = parseLine(line);
+    if (candle !== null) dec = bot.onCandle(candle.asset, candle.stamp, candle.openPx, candle.closePx);
   } catch {
-    dec = HOLD;
+    dec = HOLD_DECISION;
   }
   if (!process.stdout.write(`${JSON.stringify(dec)}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
