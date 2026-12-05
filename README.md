@@ -13,18 +13,23 @@ is scored on final BTC × (1 − worst drawdown).
 
 `main.ts` reads one JSON candle line per asset per step on stdin and answers
 exactly one JSON decision line (`hold`, or `buy`/`sell` with a whole-number
-percent of total holdings between 20 and 100). It is long-only and
-drawdown-aware:
+percent of total holdings between 20 and 100). It is long-only and built
+around selectivity first, capture second:
 
-- **Entry** only on a confirmed multi-hour uptrend versus BTC: EMA(8) above
-  EMA(32), 8-hour momentum ≥ +1.2%, price within 0.2% of its 16-hour high,
-  24-hour momentum not negative, and at least two of the three assets trending
-  up.
-- **Sizing** 40% of holdings, scaled down in high volatility, capped at 85%
-  total exposure, with one 25% add-on when momentum strengthens past +2%.
-- **Exit** on a volatility-scaled trailing stop (2.5–5%), an EMA trend break, a
-  momentum roll-over, a 24-hour stale-position time stop, or a 2.5% portfolio
-  drawdown circuit breaker that flattens everything for 24 steps.
+- **Entry** only on a smooth, broad, persistent uptrend versus BTC: EMA(3)
+  above EMA(12) by ≥ 0.4%, efficiency ratio (6h) ≥ 0.25 for the asset and
+  ≥ 0.22 on cross-asset average, 3-hour momentum ≥ +0.4%, a breakout over the
+  prior 32 closes, 24-hour momentum not negative, all three assets trending
+  up — and the whole signal holding for 3 consecutive steps.
+- **Sizing** 45% of holdings, scaled down in high volatility, boosted 1.15×
+  when all three assets trend up, capped at 95% total exposure, with up to
+  three 30% pyramid adds on a gain ladder (each rung 0.2% higher).
+- **Exit** on a volatility-scaled trailing stop (2–3.5%, tightening as the
+  gain grows), a 2% hard stop under the entry, an EMA trend break, a momentum
+  roll-over, an efficiency-ratio collapse, rotation into a much stronger
+  asset, a 24-hour stale-position time stop, or a 2% portfolio drawdown
+  circuit breaker (12 steps flat, then the drawdown peak resets so the bot
+  is never locked out for the rest of the window).
 - **Fallback probe**: if no trade has filled by step 240, a minimum-size probe
   on the relatively strongest asset (tight 1.2% stop) guarantees the
   at-least-one-trade prize-eligibility bar.
@@ -40,19 +45,24 @@ Graded locally with the competition kit (`grade-local`, process driver; the
 server grades in its pinned Node 22 image) on the practice window
 2026-12-01 → 2026-12-04:
 
-- Score: **1,016,872,231,400 pBTC** (1.0169 BTC-equivalent)
-- Final BTC: 1,040,881,964,030 pBTC (+4.09%)
-- Worst drawdown: 2.31%
-- Trades: 10 (ETH 2, SOL 1, RAY 7), 0 rejected decisions
+- Score: **1,046,298,306,880 pBTC** (1.0463 BTC-equivalent)
+- Final BTC: 1,062,730,995,598 pBTC (+6.27%)
+- Worst drawdown: 1.55%
+- Trades: 8 (ETH 5, SOL 0, RAY 3), 0 rejected decisions
 
 Reference points on the same window: holding BTC scores exactly
 1,000,000,000,000 pBTC but is prize-ineligible (no trades); the kit's
 one-candle momentum baseline scores about 0.62 BTC-equivalent with a 21%
-drawdown. The practice window's last day was a broad alt-versus-BTC rally, so
-these numbers flatter any long-biased strategy; the final window is future
-data and may look very different. Parameters were chosen for robustness across
-downtrend-mirror and resampled variants of the practice data, not to maximize
-this window.
+drawdown. The practice window was two choppy days and one smooth
+alt-versus-BTC melt-up day (about +10%); the bot sat out the chop and
+captured the melt-up. The final window is future data and may have no
+melt-up at all, so these numbers flatter any long-biased strategy.
+Parameters were chosen for robustness across a scenario suite, not to
+maximize this window: on a sign-flipped (downtrend) mirror of the practice
+data the bot scores 0.9981 with a 0.10% drawdown, on time-reversed data
+0.9944, on standalone halves/quarters between 0.9963 and 1.0463, and across
+40 block-bootstrapped variants the median score is 0.9941 with the worst
+drawdown at most 3.02%. See STRATEGY.md for the full validation summary.
 
 ## Run / grade locally
 
