@@ -19,22 +19,27 @@
 //   cash is deployed into the current buy instead of sitting idle.
 // - Dip sleeve: in a range regime (32/48/96-candle returns bounded), an asset that falls at least
 //   about 1% below its 48-candle mean (or 32-candle early on) arms a dip entry; entry waits for the
-//   fall to pause, sizes by armed depth under a joint dip budget, and is blocked in freefall, in
-//   high volatility, while momentum is still deeply negative, and while the portfolio is in drawdown
-//   unless the dip is deep. Dip exits take profit at +2.2% or on a mean touch above +1.2%, stop out
-//   at a volatility-scaled stop, time out when the bounce is spent, and convert into trend positions
-//   when the bounce thrusts with breadth — so a dip that turns into a trend birth is held, not sold.
+//   fall to pause, sizes by armed depth (45/40/35/30%) under a joint dip budget, and is blocked in
+//   freefall, in high volatility, while momentum is still deeply negative, and while the portfolio
+//   is in drawdown unless the dip is deep. A dip that deepens 0.6% past its armed depth within 16
+//   steps buys one averaging-down tranche. Dip exits take profit at +2.2% or on a mean touch above
+//   +1.2%, stop out at a volatility-scaled stop, time out when the bounce is spent, and convert
+//   into trend positions when the bounce thrusts with breadth — so a dip that turns into a trend
+//   birth is held, not sold.
 // - Trend sleeve: a steady grind (96-candle return above +1.2% with a high 32-candle efficiency
 //   ratio) enters without a thrust bar, and persistent high-score trends enter on a persistence count.
 //
-// Risk shell: a volatility-scaled trailing stop with graduated derisking, shock exits on 15/30-minute
-// drops, a breakeven lock, fast-fail and stall exits for unconfirmed entries, a rollover profit-take,
-// trend-decay and time stops, rotation out of a fading holding into a much stronger flat asset, a
-// soft drawdown breaker (entries and adds block beyond 2.2% drawdown, strong ignition may override)
-// and a hard breaker (flatten beyond 3.0%, cool down, then re-enter at reduced size), a losing-streak
-// breaker, volatility-target entry scaling, and an end-of-window hold that keeps winners to the
-// close-sale while still allowing strong-score adds. A late fallback probe guarantees at least one
-// filled trade (the prize-eligibility bar).
+// Risk shell: a volatility-scaled trailing stop with graduated derisking (tightened to 1.5% once a
+// position's peak gain passes 7%, so large winners lock in early on a rollover), shock exits on
+// 15/30-minute drops, a breakeven lock, fast-fail and stall exits for unconfirmed entries, a
+// rollover profit-take, trend-decay and time stops, rotation out of a fading holding into a much
+// stronger flat asset, a soft drawdown breaker (entries and adds block beyond 2.2% drawdown, strong
+// ignition may override) and a hard breaker (flatten beyond 3.0%, cool down, then re-enter at
+// reduced size), a losing-streak breaker, volatility-target entry scaling, and an end-of-window
+// hold that keeps winners to the close-sale while still allowing strong-score adds — except that
+// in the last 20 steps a winner stretched over its 12-candle EMA sells half into strength once,
+// after which late adds stop (no time remains to recover a late drawdown). A late fallback probe
+// guarantees at least one filled trade (the prize-eligibility bar).
 //
 // The bot mirrors the ledger's exact integer accounting (fills at the next candle's open, 0.3% fee,
 // percent-of-holdings sizing, pending-order cash reservation) so its internal equity estimate tracks
@@ -80,6 +85,7 @@ const PR = {
   dip_on: 1, dip_vol_mult: 2.2, dip_gain: 0.022, dip_age: 24, dip_stop: 0.011,
   vol_ref: 0.0035,
   trail_mult: 4.0, trail_min: 0.020, trail_max: 0.026,
+  pp_gain: 0.07, pp_trail: 0.015,
   hard_stop: 0.025, shock1: -0.018, shock2: -0.026, shock_full: -0.032,
   roll_gain: 0.012, roll_score: 0.65, roll_r12: 0.016,
   time_stop: 48,
@@ -87,6 +93,7 @@ const PR = {
   streak_cool: 24, streak_max: 2,
   cooldown: 3, loss_cooldown: 6,
   end_no_entry: 274, end_hold_from: 262,
+  late_from: 268, late_ext: 0.012, late_ext_gain: 0.05, late_trim_frac: 0.5,
   fallback_step: 250, hard_fallback: 272,
 };
 
@@ -119,6 +126,7 @@ interface AssetState {
   dipArmedUntil: number;
   dipArmedDepth: number;
   converted: boolean;
+  lateTrimmed: boolean;
 }
 
 function newAsset(): AssetState {
@@ -127,7 +135,7 @@ function newAsset(): AssetState {
     entryStep: -1, entryClose: 0, peak: 0, adds: 0, lastAdd: -99,
     streak: 0, cooldownUntil: -1, probe: false, mode: '', negStreak: 0,
     derisked: false, deriskStep: -99, rollStreak: 0, stopExit: false,
-    dipArmedUntil: -1, dipArmedDepth: 0, converted: false,
+    dipArmedUntil: -1, dipArmedDepth: 0, converted: false, lateTrimmed: false,
   };
 }
 
@@ -202,6 +210,7 @@ class Bot {
         s.derisked = false;
         s.negStreak = 0;
         s.rollStreak = 0;
+        s.lateTrimmed = false;
       }
       s.qty += q;
       this.filled += 1;
@@ -454,8 +463,21 @@ class Bot {
     }
     if (s.mode === 'probe_ign' && this.strongIgnition()) s.mode = 'ign';
     if (endHold) {
+      // Late-window extension trim: in the last 20 steps there is no time to recover a
+      // drawdown, so a winning position (gain > 5%) stretched more than 1.2% above its
+      // 12-candle EMA sells half into strength, once per position. After any position
+      // has trimmed, late adds stop portfolio-wide: re-levering into another asset
+      // would undo the de-risking the trim just bought.
+      if (
+        this.step >= PR.late_from && !s.lateTrimmed && gain > PR.late_ext_gain &&
+        cf > (s.ema12 as number) * (1 + PR.late_ext)
+      ) {
+        s.lateTrimmed = true;
+        return this.sellFrac(s, t, PR.late_trim_frac);
+      }
       // late window: hold winners to the close-sale; adds only on strong score
-      if (sc > 1.2 && this.step < 280 && this.step - s.lastAdd >= 2) {
+      const anyLateTrim = [...this.assets.values()].some((x) => x.lateTrimmed);
+      if (sc > 1.2 && this.step < 280 && this.step - s.lastAdd >= 2 && !anyLateTrim) {
         const target = this.targetWeights(PR.target_ign);
         const tw = target.get(asset) ?? 0;
         const cw = this.weight(s);
@@ -472,6 +494,10 @@ class Bot {
     }
     let trail = Math.min(Math.max(PR.trail_mult * v, PR.trail_min), PR.trail_max);
     if (s.probe) trail = 0.012;
+    // profit-protect: a position whose peak gain exceeds 7% gets a tighter first-stage
+    // trail (1.5%), so a large winner that rolls over locks in half early instead of
+    // riding the full 2.0-2.6% band down; the deeper full-exit band tightens with it.
+    if (gainPeak > PR.pp_gain) trail = Math.min(trail, PR.pp_trail);
     if (cf < s.peak * (1 - trail - 0.012)) return this.sellAll(s, t, asset);
     if (cf < s.peak * (1 - trail) && (sc < 0.5 || this.ret(s, 4) < -0.002)) {
       if (s.derisked) return this.sellAll(s, t, asset);
@@ -699,7 +725,7 @@ class Bot {
     if (!paused) return null; // still falling: wait for the pause
     if (this.score(s) < -1.2) return null;
     if (depth < 0.01 && this.score(s) <= -0.3) return null; // stale bounce: momentum still falling
-    let size = s.dipArmedDepth >= 0.018 ? 40 : s.dipArmedDepth >= 0.012 ? 35 : s.dipArmedDepth >= 0.01 ? 30 : 25;
+    let size = s.dipArmedDepth >= 0.018 ? 45 : s.dipArmedDepth >= 0.012 ? 40 : s.dipArmedDepth >= 0.01 ? 35 : 30;
     size = Math.min(size, Math.trunc((0.7 - dipExp) * 100));
     if (size < 20) return null;
     const ddNow = this.eqPeak > 0 ? (this.eqPeak - Number(eq)) / this.eqPeak : 0;
@@ -723,6 +749,20 @@ class Bot {
     }
     const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
     const sc = this.score(s);
+    // averaging-down add: a dip that deepens at least 0.6% beyond its armed depth within
+    // 16 steps (and has not stopped out) buys one more 20% tranche at the better price,
+    // while total exposure stays under 75% and the market is not in freefall.
+    if (
+      s.adds === 0 && age <= 16 && depth >= s.dipArmedDepth + 0.006 &&
+      this.exposure() < 0.75 && this.prevMarket[1] >= -0.016
+    ) {
+      const dec = this.tryBuy(s, t, 20);
+      if (dec !== null) {
+        s.adds += 1;
+        s.lastAdd = this.step;
+      }
+      return dec;
+    }
     if (sc > 1.5 && this.ret(s, 4) > 0.012 && (this.prevMarket[2] >= 2 || this.ret(s, 4) >= 0.016)) {
       s.mode = 'trend';
       s.converted = true; // strong thrust: the dip is a trend birth, hold it

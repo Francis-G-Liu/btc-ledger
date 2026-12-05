@@ -63,9 +63,13 @@ All signals are computed from closes. Per asset, each step:
 - **Entry**: while armed, the fall must pause (2-candle return not deeply
   negative with an uptick, or a deep dip with a mild 2-candle return), the
   score must be above −1.2 (and above −0.3 for shallow current depth, so
-  stale bounces are skipped), size is 40/35/30/25% by armed depth under a
+  stale bounces are skipped), size is 45/40/35/30% by armed depth under a
   joint 70% dip budget, and a portfolio drawdown above 0.5% blocks entry
   unless the dip is deep (armed depth ≥ 1.8%).
+- **Averaging-down add**: a dip position that deepens at least 0.6% beyond
+  its armed depth within 16 steps (without stopping out) buys one more 20%
+  tranche at the better price, while total exposure stays under 75% and the
+  market average r12 is above −1.6%.
 
 ## Exits
 
@@ -75,7 +79,9 @@ shock exits (30-minute return below −3.2% exits fully; 15-minute below −1.8%
 or 30-minute below −2.6% halves, a second shock exits), a derisk follow-up
 (two steps after a halving, weak momentum exits the rest; a recovery
 re-arms), a volatility-scaled trailing stop (4σ clamped to 2.0–2.6%, plus a
-deeper full-exit band), a breakeven lock (peak gain above +2% given back to
+deeper full-exit band; tightened to 1.5% once a position's peak gain passes
++7%, so a large winner that rolls over locks in half early instead of riding
+the full band down), a breakeven lock (peak gain above +2% given back to
 +0.3% with a weak score exits), fast-fail (age ≥ 4, losing, score < 0.8,
 r12 < +1.2%), stall (age ≥ 14, gain < +0.6%, score < 0.8), a graduated
 rollover profit-take (gain > +1.2%, r4 < 0, score < 0.65, r12 < +1.6% and a
@@ -106,7 +112,13 @@ market average r12 falls below −1.6%.
 - **Cooldowns**: 3 steps after an exit (6 after a losing one; 3/8 for dips).
 - **End of window**: no new entries from step 274; from step 262 positions
   hold to the close-sale (only the hard stop, shock-full and hard breaker
-  exit), with adds allowed on strong scores before step 280.
+  exit), with adds allowed on strong scores before step 280. One exception:
+  in the last 20 steps (from step 268) a winning position (gain > +5%)
+  stretched more than 1.2% above its 12-candle EMA sells half into strength,
+  once per position — with no time left to recover a late drawdown, banking
+  half of an extended winner costs little final BTC and caps the drawdown
+  term. After any position has trimmed, late adds stop portfolio-wide, so
+  the freed cash is not re-levered into another asset.
 - **Fallback**: if nothing has filled by step 250, the relatively strongest
   asset gets a 20% probe (EMA and momentum conditions until step 272, then
   unconditional), guaranteeing the at-least-one-trade prize bar.
@@ -117,23 +129,34 @@ Parameters sit on broad plateaus, chosen against a scenario suite rather than
 the practice window alone (local simulator mirroring the kit's ledger;
 grade-local confirms the same numbers):
 
-- Practice window: score 1.0750, final 1.0992 BTC, worst drawdown 2.20%,
-  16 trades.
-- Sign-flipped mirror (every return negated): score 0.9953, final 1.0027,
-  drawdown 0.74% — the bot mostly stands aside in a downtrend and harvests
+- Practice window: score 1.0870, final 1.1042 BTC, worst drawdown 1.56%,
+  18 trades.
+- Sign-flipped mirror (every return negated): score 0.9980, final 1.0064,
+  drawdown 0.84% — the bot mostly stands aside in a downtrend and harvests
   mirror dips.
-- Standalone halves: 1.0030 / 1.0191. Standalone thirds: 0.9997 / 0.9827 /
-  1.0255 (the middle third starts cold at the day-2 spike).
+- Standalone halves: 1.0042 / 1.0230. Standalone thirds: 0.9996 / 0.9818 /
+  1.0290 (the middle third starts cold at the day-2 spike).
 - 150 block-bootstrapped variants (24-step joint blocks): median score
-  0.9723, 90th-percentile drawdown 4.32%.
-- Synthetic regimes (60 paths each): flat chop median 0.9517, downtrend
-  0.9539, uptrend 0.9646, crash-and-recover 0.9916, high-volatility chop
-  0.9349. Synthetic returns are iid noise, which denies the dip sleeve the
+  0.9759, 90th-percentile drawdown 4.51%.
+- Synthetic regimes (60 paths each): flat chop median 0.9507, downtrend
+  0.9527, uptrend 0.9654, crash-and-recover 0.9898, high-volatility chop
+  0.9289. Synthetic returns are iid noise, which denies the dip sleeve the
   short-horizon mean reversion real pool prices show, so these medians are
   pessimistic for it; they mainly bound the drawdown tail.
-- Parameter sensitivity: ±20% on each of 29 key parameters keeps the
-  practice score in [1.0586, 1.0752] and the mirror score at 0.9953 except
-  the weak-ignition bar (0.9840 at −20%). No single parameter is a cliff.
+- Noise and alignment checks on the practice window: adding 5bp / 15bp
+  Gaussian noise to every close (40 seeds each) gives median scores 1.0700 /
+  1.0532 — the score degrades gracefully rather than depending on exact
+  prints. Starting the window 4/8/16 steps late scores 1.0762 / 1.0765 /
+  1.0489. Permuting the asset labels scores 1.0870–1.0872 (the bot is
+  label-invariant up to tie-breaks).
+- Parameter sensitivity: the three revised mechanisms sit on plateaus, not
+  cliffs. Moving the late-trim start across steps 264–272 keeps the practice
+  score in [1.0778, 1.0860] with drawdown ≤ 1.84%; the extension bar at
+  1.0–1.4% gives [1.0842, 1.0860]; the profit-protect trail at 1.2–1.8% and
+  its gain bar at +5–7% give [1.0787, 1.0860]. Earlier ±20% sweeps of the
+  29 inherited parameters likewise showed no cliff (practice score within
+  [1.0586, 1.0752] around the pre-revision 1.0750, mirror flat at 0.9953
+  except the weak-ignition bar).
 
 The known weakness is a steady, low-thrust grind: ignition bars need thrust,
 so a slow melt-up is captured late and partially by the trend sleeve. That is

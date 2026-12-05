@@ -27,24 +27,29 @@ around selectivity first, capture second. Three sleeves share one risk shell:
   deployed into the current buy instead of sitting idle.
 - **Dip sleeve**: in a range regime, an asset that falls about 1% below its
   48-candle mean arms a dip entry; entry waits for the fall to pause, sizes by
-  armed depth under a joint dip budget, and is blocked in freefall, in high
-  volatility, while momentum is still deeply negative, and while the portfolio
-  is in drawdown unless the dip is deep. Dips take profit at +2.2% or on a
-  mean touch above +1.2%, stop out at a volatility-scaled stop, time out when
-  the bounce is spent, and convert into trend positions when the bounce
-  thrusts with breadth — a dip that turns into a trend birth is held, not sold.
+  armed depth (45/40/35/30%) under a joint dip budget, and is blocked in
+  freefall, in high volatility, while momentum is still deeply negative, and
+  while the portfolio is in drawdown unless the dip is deep. A dip that
+  deepens 0.6% past its armed depth buys one averaging-down tranche. Dips
+  take profit at +2.2% or on a mean touch above +1.2%, stop out at a
+  volatility-scaled stop, time out when the bounce is spent, and convert into
+  trend positions when the bounce thrusts with breadth — a dip that turns
+  into a trend birth is held, not sold.
 - **Trend sleeve**: a steady grind (96-candle return above +1.2% with a high
   32-candle efficiency ratio) enters without a thrust bar, and persistent
   high-score trends enter on a persistence count.
-- **Risk shell**: a volatility-scaled trailing stop with graduated derisking,
-  shock exits on 15/30-minute drops, a breakeven lock, fast-fail and stall
-  exits, a rollover profit-take, trend-decay and time stops, rotation out of a
-  fading holding, a soft drawdown breaker (entries and adds block beyond 2.2%
-  drawdown; strong ignition may override), a hard breaker (flatten beyond
-  3.0%, cool down, re-enter smaller), a losing-streak breaker,
-  volatility-target entry scaling, and an end-of-window hold that keeps
-  winners to the close-sale. A late fallback probe guarantees at least one
-  filled trade (the prize-eligibility bar).
+- **Risk shell**: a volatility-scaled trailing stop with graduated derisking
+  (tightened to 1.5% once a position's peak gain passes +7%, so large winners
+  lock in early on a rollover), shock exits on 15/30-minute drops, a breakeven
+  lock, fast-fail and stall exits, a rollover profit-take, trend-decay and
+  time stops, rotation out of a fading holding, a soft drawdown breaker
+  (entries and adds block beyond 2.2% drawdown; strong ignition may override),
+  a hard breaker (flatten beyond 3.0%, cool down, re-enter smaller), a
+  losing-streak breaker, volatility-target entry scaling, and an
+  end-of-window hold that keeps winners to the close-sale — except that in
+  the last 20 steps a winner stretched over its 12-candle EMA sells half into
+  strength once, after which late adds stop. A late fallback probe guarantees
+  at least one filled trade (the prize-eligibility bar).
 
 The bot mirrors the ledger's exact integer accounting (next-open fills, fee,
 percent sizing, pending-order cash reservation) internally, uses no
@@ -57,26 +62,29 @@ Graded locally with the competition kit (`grade-local`, process driver; the
 server grades in its pinned Node 22 image) on the practice window
 2026-12-01 → 2026-12-04:
 
-- Score: **1,075,018,337,207 pBTC** (1.0750 BTC-equivalent)
-- Final BTC: 1,099,224,702,896 pBTC (+9.92%)
-- Worst drawdown: 2.20%
-- Trades: 16 (ETH 1, SOL 4, RAY 11), 0 rejected decisions
+- Score: **1,086,997,098,929 pBTC** (1.0870 BTC-equivalent)
+- Final BTC: 1,104,248,039,545 pBTC (+10.42%)
+- Worst drawdown: 1.56%
+- Trades: 18 (ETH 2, SOL 5, RAY 11), 0 rejected decisions
 
 Reference points on the same window: holding BTC scores exactly
 1,000,000,000,000 pBTC but is prize-ineligible (no trades); buying and
 holding the best single asset (RAY) scores about 1.09 before its drawdown
 penalty. The practice window was two choppy days and one smooth
 alt-versus-BTC melt-up day (about +10%); the bot harvested range dips during
-the chop, converted the melt-up's dip entries into trend positions, and held
-them to the close. The final window is future data and may have no melt-up
-at all, so these numbers flatter any long-biased strategy. Parameters were
-chosen for robustness across a scenario suite, not to maximize this window:
-on a sign-flipped (downtrend) mirror of the practice data the bot scores
-0.9953 with a 0.74% drawdown, standalone halves score 1.0030 and 1.0191,
-across 150 block-bootstrapped variants (block 24) the median score is 0.9723
-with a 90th-percentile drawdown of 4.32%, and ±20% perturbations of every
-key parameter keep the practice score between 1.0586 and 1.0752 (no cliffs).
-See STRATEGY.md for the full validation summary.
+the chop, converted the melt-up's dip entries into trend positions, locked in
+half of its largest winner when it rolled over, trimmed extended winners
+into strength in the final steps, and held the rest to the close. The final
+window is future data and may have no melt-up at all, so these numbers
+flatter any long-biased strategy. Parameters were chosen for robustness
+across a scenario suite, not to maximize this window: on a sign-flipped
+(downtrend) mirror of the practice data the bot scores 0.9980 with a 0.84%
+drawdown, standalone halves score 1.0042 and 1.0230, across 150
+block-bootstrapped variants (block 24) the median score is 0.9759 with a
+90th-percentile drawdown of 4.51%, 5bp/15bp noise on every close gives
+median scores of 1.0700/1.0532, and the revised mechanisms' parameters sit
+on plateaus (practice score 1.0778–1.0860 across the tested neighbourhoods,
+no cliffs). See STRATEGY.md for the full validation summary.
 
 ## Run / grade locally
 
