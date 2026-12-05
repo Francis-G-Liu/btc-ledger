@@ -1,4 +1,4 @@
-# BTC Ledger — drawdown-aware trend bot
+# BTC Ledger — cross-sectional momentum bot with a dip sleeve
 
 [![make.fun · u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 [![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Francis-G-Liu/btc-ledger/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
@@ -14,49 +14,42 @@ is scored on final BTC × (1 − worst drawdown).
 `main.ts` reads one JSON candle line per asset per step on stdin and answers
 exactly one JSON decision line (`hold`, or `buy`/`sell` with a whole-number
 percent of total holdings between 20 and 100). It is long-only and built
-around selectivity first, capture second:
+around selectivity first, capture second. Three sleeves share one risk shell:
 
-- **Entry** only on a smooth, broad, persistent uptrend versus BTC: EMA(3)
-  above EMA(12) by ≥ 0.4%, efficiency ratio (6h) ≥ 0.25 for the asset and
-  ≥ 0.22 on cross-asset average, 3-hour momentum ≥ +0.4%, a breakout over the
-  prior 32 closes, 24-hour momentum not negative, all three assets trending
-  up — and the whole signal holding for 3 consecutive steps. When the
-  cross-asset average 3-hour momentum is at least +1.5% (a common-factor
-  thrust), the two slowest conditions relax — the 6-hour efficiency ratio may
-  be substituted by a strong 3-hour one, and the breakout by strong own
-  momentum — so trend births are caught about 4 steps earlier while
-  single-asset spikes stay blocked.
-- **Concentration**: assets are ranked by 3-hour momentum on the previous
-  step's cross-section. Near-leader qualifiers enter at full size; weaker
-  ones enter only as 20% satellites, one satellite slot at a time, once the
-  leader position is profitable, and a much stronger candidate switches the
-  slot. After a winning leader exit, a 6-step rotation window lets the top-2
-  assets enter at full size.
-- **Sizing** 45% of holdings, scaled down in high volatility (0.3% reference,
-  exponent 0.7), boosted 1.15× when all three assets trend up, capped at 95%
-  total exposure, with up to three 30% pyramid adds on a gain ladder (each
-  rung 0.2% higher, one step apart during market thrust).
-- **Exit** on a volatility-scaled trailing stop (2–3.5%, tightening as the
-  gain grows), a 2% hard stop under the entry, an EMA trend break, a momentum
-  roll-over, an efficiency-ratio collapse, rotation into a much stronger
-  asset, a 24-hour stale-position time stop, or a two-tier drawdown circuit
-  breaker (beyond 2.2% new entries and adds block for 12 steps; beyond 2.8%
-  everything flattens; the drawdown peak resets on expiry so the bot is
-  never locked out for the rest of the window). From step 264 the trailing
-  and trend exits disarm — only a 3% hard stop, a 2.5% drop from the peak
-  close, or the hard breaker can exit — so late noise dips do not forfeit
-  the final leg.
-- **Reclaim re-entry**: two consecutive closes back above an exit peak under
-  market thrust, at or near the momentum lead, re-enter at 40% — repairing a
-  shakeout stop-out instead of missing the recovery leg.
-- **Fallback probe**: if no trade has filled by step 240, a minimum-size probe
-  on the relatively strongest asset (tight 1.2% stop) guarantees the
-  at-least-one-trade prize-eligibility bar.
+- **Ignition sleeve**: when the cross-asset average 1-hour and 3-hour momentum
+  clear thrust bars with breadth (a common-factor move, not a single-asset
+  spike), assets enter staged toward cross-sectional target weights. Targets
+  come from a volatility-normalized momentum score (3-hour and 1-hour returns
+  over 24-candle volatility), soft-thresholded, powered, leader-boosted and
+  capped per asset. Weak thrust and single-asset thrust open only 20% probes.
+  Adds follow the targets under confirmation gates, with a cash reserve so one
+  asset's adds cannot starve another's entry, and stranded sub-20% cash is
+  deployed into the current buy instead of sitting idle.
+- **Dip sleeve**: in a range regime, an asset that falls about 1% below its
+  48-candle mean arms a dip entry; entry waits for the fall to pause, sizes by
+  armed depth under a joint dip budget, and is blocked in freefall, in high
+  volatility, while momentum is still deeply negative, and while the portfolio
+  is in drawdown unless the dip is deep. Dips take profit at +2.2% or on a
+  mean touch above +1.2%, stop out at a volatility-scaled stop, time out when
+  the bounce is spent, and convert into trend positions when the bounce
+  thrusts with breadth — a dip that turns into a trend birth is held, not sold.
+- **Trend sleeve**: a steady grind (96-candle return above +1.2% with a high
+  32-candle efficiency ratio) enters without a thrust bar, and persistent
+  high-score trends enter on a persistence count.
+- **Risk shell**: a volatility-scaled trailing stop with graduated derisking,
+  shock exits on 15/30-minute drops, a breakeven lock, fast-fail and stall
+  exits, a rollover profit-take, trend-decay and time stops, rotation out of a
+  fading holding, a soft drawdown breaker (entries and adds block beyond 2.2%
+  drawdown; strong ignition may override), a hard breaker (flatten beyond
+  3.0%, cool down, re-enter smaller), a losing-streak breaker,
+  volatility-target entry scaling, and an end-of-window hold that keeps
+  winners to the close-sale. A late fallback probe guarantees at least one
+  filled trade (the prize-eligibility bar).
 
 The bot mirrors the ledger's exact integer accounting (next-open fills, fee,
-percent sizing) internally, uses no randomness, no clock and no network, and
-produces identical decisions on identical input. Full rationale in
-[STRATEGY.md](STRATEGY.md).
+percent sizing, pending-order cash reservation) internally, uses no
+randomness, no clock and no network, and produces identical decisions on
+identical input. Full rationale in [STRATEGY.md](STRATEGY.md).
 
 ## Practice-window results
 
@@ -64,26 +57,26 @@ Graded locally with the competition kit (`grade-local`, process driver; the
 server grades in its pinned Node 22 image) on the practice window
 2026-12-01 → 2026-12-04:
 
-- Score: **1,069,203,055,340 pBTC** (1.0692 BTC-equivalent)
-- Final BTC: 1,089,655,822,870 pBTC (+8.97%)
-- Worst drawdown: 1.88%
-- Trades: 9 (ETH 1, SOL 4, RAY 4), 0 rejected decisions
+- Score: **1,075,018,337,207 pBTC** (1.0750 BTC-equivalent)
+- Final BTC: 1,099,224,702,896 pBTC (+9.92%)
+- Worst drawdown: 2.20%
+- Trades: 16 (ETH 1, SOL 4, RAY 11), 0 rejected decisions
 
 Reference points on the same window: holding BTC scores exactly
-1,000,000,000,000 pBTC but is prize-ineligible (no trades); the kit's
-one-candle momentum baseline scores about 0.62 BTC-equivalent with a 21%
-drawdown. The practice window was two choppy days and one smooth
-alt-versus-BTC melt-up day (about +10%); the bot sat out the chop, entered
-the melt-up about 4 steps earlier than its predecessor, concentrated in the
-leader, rotated into the second leg, and held it to the close. The final
-window is future data and may have no melt-up at all, so these numbers
-flatter any long-biased strategy. Parameters were chosen for robustness
-across a scenario suite, not to maximize this window: on a sign-flipped
-(downtrend) mirror of the practice data the bot scores 0.9981 with a 0.10%
-drawdown, on time-reversed data 0.9938, on standalone halves/quarters
-between 1.0000 and 1.0422, and across 60 block-bootstrapped variants
-(block 48) the median score is 1.0095 with the worst drawdown at most
-3.31%. See STRATEGY.md for the full validation summary.
+1,000,000,000,000 pBTC but is prize-ineligible (no trades); buying and
+holding the best single asset (RAY) scores about 1.09 before its drawdown
+penalty. The practice window was two choppy days and one smooth
+alt-versus-BTC melt-up day (about +10%); the bot harvested range dips during
+the chop, converted the melt-up's dip entries into trend positions, and held
+them to the close. The final window is future data and may have no melt-up
+at all, so these numbers flatter any long-biased strategy. Parameters were
+chosen for robustness across a scenario suite, not to maximize this window:
+on a sign-flipped (downtrend) mirror of the practice data the bot scores
+0.9953 with a 0.74% drawdown, standalone halves score 1.0030 and 1.0191,
+across 150 block-bootstrapped variants (block 24) the median score is 0.9723
+with a 90th-percentile drawdown of 4.32%, and ±20% perturbations of every
+key parameter keep the practice score between 1.0586 and 1.0752 (no cliffs).
+See STRATEGY.md for the full validation summary.
 
 ## Run / grade locally
 

@@ -1,180 +1,138 @@
-// BTC Ledger bot v3: relative-strength trend capture with market-thrust waivers on BTC-quoted 15-minute candles.
+// BTC Ledger bot v4: cross-sectional momentum allocation with a mean-reversion dip sleeve,
+// shock exits and a two-tier drawdown breaker, on BTC-quoted 15-minute candles.
 //
-// Protocol (agent-fun/btc-ledger/v1): read one JSON candle line per asset per 15-minute step on stdin, answer
-// exactly one JSON decision line per input line on stdout, exit when stdin closes. Prices are integer pBTC
-// (10^-12 BTC) per whole unit, sent as decimal strings.
+// Protocol (agent-fun/btc-ledger/v1): read one JSON candle line per asset per 15-minute step on stdin,
+// answer exactly one JSON decision line per input line on stdout, exit when stdin closes. Prices are
+// integer pBTC (10^-12 BTC) per whole unit, sent as decimal strings.
 //
-// Strategy (see STRATEGY.md): long-only trend following against BTC. The score is final BTC times
-// (1 - worst drawdown) and every trade costs at least 20% of holdings plus a 0.3% fee, so the bot is built
-// around selectivity first and capture second. The v3 changes over v2, each validated against a scenario
-// suite (practice, mirrored, sub-windows, bootstraps, synthetic regimes):
+// Strategy (see STRATEGY.md): long-only against BTC. The score is final BTC times (1 - worst
+// drawdown) and every trade costs at least 20% of holdings plus a 0.3% fee, so the bot is built
+// around selectivity first and capture second. It runs three sleeves that share one risk shell:
 //
-// - Market-thrust waivers: when the cross-asset average 3-hour momentum is at least +1.5% (a common-factor
-//   thrust), the two slowest entry conditions relax — the 6-hour efficiency ratio may be substituted by a
-//   strong 3-hour efficiency ratio, and the 32-candle breakout may be substituted by strong own momentum.
-//   Trend births are detected about 4 steps earlier, while single-asset spikes (average momentum low) stay
-//   blocked by the full v2 stack.
-// - Relative-strength concentration: assets are ranked by 3-hour momentum on the previous step's
-//   cross-section. Near-leader assets enter at full size; weaker qualifiers enter only as 20% satellites,
-//   one satellite slot at a time, and only once the leader position is profitable (or exposure is still
-//   low). A much stronger satellite candidate switches the slot (sells the held satellite, buys the
-//   candidate). After a winning leader exit, a 6-step rotation window lets the top-2 assets enter at full
-//   size so capital rotates into the next leg without delay.
-// - Reclaim re-entry: after an exit, two consecutive closes back above the exit peak with market thrust
-//   re-enter at 40% (leader-priority gated), so a stop-out shakeout in a continuing trend is repaired
-//   instead of missing the recovery leg.
-// - Two-tier drawdown breaker: drawdown beyond 2.2% blocks new entries and adds (peak resets after 12
-//   steps); beyond 2.8% flattens everything. The v2 single 2% flattening breaker whipsawed positions at
-//   dip bottoms; the tiered version protects capital without forcing exits into noise.
-// - End-of-window hold: from step 264 the trailing/trend exits disarm (the ledger sells open positions at
-//   the latest close anyway); only a 3% hard stop under the entry, a 2.5% drop from the peak close, or the
-//   hard breaker can exit. Late noise dips no longer forfeit the final leg, while a genuine late crash is
-//   still bounded.
-// - Volatility-scaled sizing strengthened (reference volatility 0.3%, exponent 0.7) and the losing-exit
-//   cooldown lengthened to 24 steps, cutting churn in high-volatility chop.
+// - Ignition sleeve: when the cross-asset average 1-hour momentum and 3-hour momentum clear thrust
+//   bars with breadth (a common-factor move, not a single-asset spike), assets enter staged toward
+//   cross-sectional target weights. Targets come from a volatility-normalized momentum score
+//   (3-hour and 1-hour returns divided by 24-candle volatility), soft-thresholded, powered, given a
+//   leader boost and capped per asset. Weak thrust and single-asset thrust open only 20% probes,
+//   which are upgraded or cut quickly. Adds follow the target weights under confirmation gates, with
+//   a cash reserve so one asset's adds cannot starve another asset's entry, and stranded sub-20%
+//   cash is deployed into the current buy instead of sitting idle.
+// - Dip sleeve: in a range regime (32/48/96-candle returns bounded), an asset that falls at least
+//   about 1% below its 48-candle mean (or 32-candle early on) arms a dip entry; entry waits for the
+//   fall to pause, sizes by armed depth under a joint dip budget, and is blocked in freefall, in
+//   high volatility, while momentum is still deeply negative, and while the portfolio is in drawdown
+//   unless the dip is deep. Dip exits take profit at +2.2% or on a mean touch above +1.2%, stop out
+//   at a volatility-scaled stop, time out when the bounce is spent, and convert into trend positions
+//   when the bounce thrusts with breadth — so a dip that turns into a trend birth is held, not sold.
+// - Trend sleeve: a steady grind (96-candle return above +1.2% with a high 32-candle efficiency
+//   ratio) enters without a thrust bar, and persistent high-score trends enter on a persistence count.
 //
-// Entries still require the full selectivity stack (EMA spread, efficiency ratios, momentum, breakout,
-// 24-hour regime, all-three-assets breadth, 3-step persistence) outside thrust conditions; exits combine a
-// volatility-scaled trailing stop that tightens as the gain grows, a hard stop under the entry, an EMA
-// trend break, a momentum roll-over, an efficiency-ratio collapse, a stale-position time stop, and rotation
-// out of a fading holding. Pyramid adds follow a gain ladder, one step apart during market thrust. A
-// late-window fallback probe guarantees at least one filled trade (the prize-eligibility bar).
+// Risk shell: a volatility-scaled trailing stop with graduated derisking, shock exits on 15/30-minute
+// drops, a breakeven lock, fast-fail and stall exits for unconfirmed entries, a rollover profit-take,
+// trend-decay and time stops, rotation out of a fading holding into a much stronger flat asset, a
+// soft drawdown breaker (entries and adds block beyond 2.2% drawdown, strong ignition may override)
+// and a hard breaker (flatten beyond 3.0%, cool down, then re-enter at reduced size), a losing-streak
+// breaker, volatility-target entry scaling, and an end-of-window hold that keeps winners to the
+// close-sale while still allowing strong-score adds. A late fallback probe guarantees at least one
+// filled trade (the prize-eligibility bar).
 //
 // The bot mirrors the ledger's exact integer accounting (fills at the next candle's open, 0.3% fee,
-// percent-of-holdings sizing) so its internal equity estimate tracks the official one. Everything is
-// deterministic: no randomness, no clock, no network, no imports. Money math is BigInt; indicators use
-// ordinary double arithmetic on the same inputs every run, so two runs decide identically.
+// percent-of-holdings sizing, pending-order cash reservation) so its internal equity estimate tracks
+// the official one. Everything is deterministic: no randomness, no clock, no network, no imports.
+// Money math is BigInt; indicators use ordinary double arithmetic on the same inputs every run, so
+// two runs decide identically. Any unexpected internal error answers hold for that line instead of
+// crashing, and the process exits 0 when stdin closes.
 
 const P = 10n ** 12n; // pBTC per BTC; also quantity units per whole asset unit
 const STEP_MS = 15 * 60_000;
-const TOTAL_STEPS = 288; // window length fixed by the rules
+const TOTAL = 288; // window length fixed by the rules
+
+function value(q: bigint, p: bigint): bigint {
+  return (q * p) / P;
+}
+function afterFee(x: bigint): bigint {
+  return (x * 9970n) / 10000n;
+}
+/** Python-style floor division for BigInt (divisor positive here). */
+function floorDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b !== 0n && a < 0n !== b < 0n ? q - 1n : q;
+}
+/** Python round(): round half to even. Inputs here are non-negative. */
+function pyRound(x: number): number {
+  const f = Math.floor(x);
+  const d = x - f;
+  if (d > 0.5) return f + 1;
+  if (d < 0.5) return f;
+  return f % 2 === 0 ? f : f + 1;
+}
 
 // --- strategy parameters (chosen on a broad plateau, see STRATEGY.md) ---
-const EMA_FAST = 3;
-const EMA_SLOW = 12;
-const WARMUP = 28; // candles of history before any entry
-const MOM_N = 12; // 3-hour momentum lookback (candles)
-const MOM_MIN = 0.004; // entry needs +0.4% over MOM_N
-const MOM_SHORT_N = 6; // 1.5-hour confirmation lookback
-const MOM_SHORT_MIN = 0.0005; // ... and +0.05% over MOM_SHORT_N
-const SPREAD_MIN = 0.004; // fast EMA must clear slow EMA by 0.4%
-const EXIT_EMA_EPS = 0.001; // exit when fast EMA falls 0.1% below slow EMA
-const ER_N = 24; // efficiency-ratio lookback (6 hours)
-const ER_MIN = 0.25; // entry needs this asset's efficiency ratio at least 0.25
-const ER_AVG_MIN = 0.22; // ... and the cross-asset average at least 0.22
-const ER_EXIT_MIN = 0.2; // exit when the efficiency ratio collapses below 0.2 ...
-const ER_EXIT_MIN_HOLD = 16; // ... after holding at least this many steps
-const LONG_N = 96; // 24-hour regime lookback
-const LONG_MIN = 0; // asset's LONG_N momentum must not be negative
-const LONG_AVG_MIN = -0.005; // cross-asset average LONG_N momentum above -0.5%
-const BREAK_N = 32; // entry needs a breakout over the prior 32 closes ...
-const BREAK_MARGIN = 0.0005; // ... by at least 0.05%
-const MIN_UP_ASSETS = 3; // all three assets in an EMA uptrend
-const PERSIST_K = 3; // full entry signal must hold this many consecutive steps
-const WAIVER_AVG_M12 = 0.015; // market thrust: cross-asset average MOM_N momentum at least +1.5%
-const WAIVER_ER12_MIN = 0.35; // thrust substitute: 3-hour efficiency ratio at least 0.35 ...
-const WAIVER_ER24_FLOOR = 0.15; // ... with the 6-hour efficiency ratio at least 0.15
-const WAIVER_ER12_AVG = 0.3; // thrust substitute for the average: mean 3-hour efficiency ratio at least 0.30
-const WAIVER_M12 = 0.02; // thrust substitute for the breakout: own MOM_N momentum at least +2%
-const CONC_MARGIN = 0.01; // near-leader: own MOM_N momentum within 1% of the leader's
-const SAT_SIZE = 20; // satellite entry size, percent of total holdings
-const SAT_SLOT = 0.15; // satellite slot: total satellite exposure below 15% counts as free
-const SAT_LEADER_GAIN = 0.015; // satellite allowed once the leader position is up at least 1.5%
-const SAT_SWITCH_GAP = 0.01; // satellite switch: candidate beats held satellite by 1% over MOM_N
-const ROT_WINDOW = 6; // steps after a winning leader exit where the top-2 assets count as near-leader
-const ROT_TOP2_MARGIN = 0.002; // rotation-window near-leader margin under the second-ranked momentum
-const RECLAIM_WINDOW = 10; // steps after an exit where a reclaim re-entry is allowed
-const RECLAIM_CONFIRM = 2; // consecutive closes above the exit peak a reclaim needs
-const RECLAIM_SIZE = 40; // reclaim entry size, percent of total holdings
-const RECLAIM_MARGIN = 0.002; // reclaim needs own MOM_N momentum within 0.2% of the leader's (or be leader)
-const SIZE_BASE = 45; // entry size, percent of total holdings
-const SIZE_MAX = 55;
-const BREADTH_BOOST = 1.15; // size multiplier when all three assets trend up
-const MAX_EXPOSURE = 0.95; // cap on total position value / equity
-const VOL_N = 32; // volatility lookback (candles)
-const VOL_REF = 0.003; // reference 15-minute volatility for sizing
-const VOL_POW = 0.7; // size scales with (VOL_REF / vol) ** VOL_POW, down only
-const STOP_MIN = 0.02; // trailing-stop floor (2% below peak close)
-const STOP_MAX = 0.035; // trailing-stop cap
-const STOP_VOL_MULT = 4.5; // stop = clamp(STOP_VOL_MULT * vol, STOP_MIN, STOP_MAX)
-const LOCK_TIGHTEN = 0.25; // trailing stop tightens by this fraction of the peak gain ...
-const LOCK_FLOOR = 0.008; // ... down to a 0.8% floor
-const HARD_STOP = 0.02; // exit 2% below the entry close regardless of the peak
-const MOM_EXIT_N = 20; // momentum roll-over exit lookback
-const MOM_EXIT_MIN = -0.01; // exit when MOM_EXIT_N momentum below -1%
-const TIME_STOP = 96; // exit a position held this long without progress
-const TIME_STOP_MIN_GAIN = 0.002;
-const ROT_N = 20; // rotation lookback
-const ROT_GAP = 0.014; // leave a fading holding when another asset beats it by 1.4% over ROT_N
-const COOLDOWN = 3; // steps to wait after a non-losing exit before re-entering
-const LOSS_COOLDOWN = 24; // steps to wait after a losing exit
-const BREAKER_SOFT = 0.022; // soft breaker: drawdown beyond 2.2% blocks entries/adds for BREAKER_COOL steps
-const BREAKER_HARD = 0.028; // hard breaker: drawdown beyond 2.8% flattens everything
-const BREAKER_COOL = 12; // steps a tripped breaker stays on (then the drawdown peak resets)
-const END_HOLD_STEP = 264; // from this step, trailing/trend exits disarm (see END_PEAK_STOP)
-const END_PEAK_STOP = 0.025; // end-of-window exit: close 2.5% below the peak close
-const HARD_STOP_END = 0.03; // end-of-window hard stop: 3% below the entry close
-const NO_ENTRY_TAIL = 6; // no fresh entries in the last 6 steps
-const MAX_ADDS = 3; // pyramid adds per position
-const ADD_MIN_AGE = 2; // steps between adds (1 during market thrust)
-const ADD_MIN_GAIN = 0.002; // first add rung: price 0.2% above the entry close ...
-const ADD_RUNG_STEP = 0.002; // ... each later rung 0.2% higher
-const ADD_SIZE = 30; // add size, percent of total holdings
-const FALLBACK_STEP = 240; // loosened probe entry allowed from this step
-const FALLBACK_MOM_MIN = -0.002;
-const HARD_FALLBACK_STEP = 270; // unconditional minimum probe if still no trade
-const PROBE_SIZE = 20;
-const PROBE_STOP = 0.012; // tight trailing stop for probe positions
+const PR = {
+  warmup: 20,
+  ign_r4: 0.0095, ign_r12: 0.004, ign_breadth: 2, ign_score: 0.8,
+  strong_r4: 0.012, strong_r12: 0.005,
+  ign_own_r4: 0.015, ign_prev_r4: 0.003,
+  trend_score: 2.0, trend_r12: 0.008, trend_er: 0.45, trend_avg12: 0.004, trend_persist: 2,
+  w_soft: 0.3, target_ign: 0.99, target_trend: 0.75, cap_asset: 0.55,
+  er_avg_min: 0.28, min_weight: 0.18,
+  ign_stage: 0.30, trend_stage: 0.25, reclaim_size: 0.30,
+  dip_on: 1, dip_vol_mult: 2.2, dip_gain: 0.022, dip_age: 24, dip_stop: 0.011,
+  vol_ref: 0.0035,
+  trail_mult: 4.0, trail_min: 0.020, trail_max: 0.026,
+  hard_stop: 0.025, shock1: -0.018, shock2: -0.026, shock_full: -0.032,
+  roll_gain: 0.012, roll_score: 0.65, roll_r12: 0.016,
+  time_stop: 48,
+  breaker_soft: 0.022, breaker_hard: 0.030, breaker_cool: 32,
+  streak_cool: 24, streak_max: 2,
+  cooldown: 3, loss_cooldown: 6,
+  end_no_entry: 274, end_hold_from: 262,
+  fallback_step: 250, hard_fallback: 272,
+};
 
 type Decision = { action: 'hold' } | { action: 'buy' | 'sell'; pct: number };
 const HOLD: Decision = { action: 'hold' };
 
-const value = (qty: bigint, price: bigint): bigint => (qty * price) / P;
-const afterFee = (x: bigint): bigint => (x * 9970n) / 10000n;
-
-interface Candle {
-  asset: string;
-  t: number;
-  o: bigint;
-  c: bigint;
-}
+type Pending = { side: 'buy' | 'sell'; amt: bigint; t: number } | null;
 
 interface AssetState {
-  closes: number[];
-  emaF: number | null;
-  emaS: number | null;
+  closes: number[]; // BTC-quoted closes as doubles (price / 1e12)
+  ema12: number | null;
+  ema32: number | null;
   qty: bigint;
-  latest: bigint;
-  pending: { side: 'buy' | 'sell'; amount: bigint; t: number } | null;
+  latest: bigint; // latest close, pBTC
+  pending: Pending;
   entryStep: number;
   entryClose: number;
-  peakClose: number;
+  peak: number;
   adds: number;
-  lastAddStep: number;
+  lastAdd: number;
   streak: number;
   cooldownUntil: number;
   probe: boolean;
-  sat: boolean;
+  mode: string;
+  negStreak: number;
+  derisked: boolean;
+  deriskStep: number;
+  rollStreak: number;
+  stopExit: boolean;
+  dipArmedUntil: number;
+  dipArmedDepth: number;
+  converted: boolean;
 }
 
 function newAsset(): AssetState {
   return {
-    closes: [],
-    emaF: null,
-    emaS: null,
-    qty: 0n,
-    latest: 0n,
-    pending: null,
-    entryStep: -1,
-    entryClose: 0,
-    peakClose: 0,
-    adds: 0,
-    lastAddStep: -99,
-    streak: 0,
-    cooldownUntil: -1,
-    probe: false,
-    sat: false,
+    closes: [], ema12: null, ema32: null, qty: 0n, latest: 0n, pending: null,
+    entryStep: -1, entryClose: 0, peak: 0, adds: 0, lastAdd: -99,
+    streak: 0, cooldownUntil: -1, probe: false, mode: '', negStreak: 0,
+    derisked: false, deriskStep: -99, rollStreak: 0, stopExit: false,
+    dipArmedUntil: -1, dipArmedDepth: 0, converted: false,
   };
+}
+
+interface Snap {
+  score: number; r4: number; r12: number; r32: number; vol: number; er: number;
 }
 
 class Bot {
@@ -182,479 +140,631 @@ class Bot {
   btc: bigint = P;
   step = -1;
   curT: number | null = null;
-  eqPeak = Number(P);
+  eqPeak: number = Number(P);
   breakerUntil = -1;
-  filledTrades = 0;
-  prevM12 = new Map<string, number>();
-  switchOut: string | null = null;
-  switchIn = new Map<string, number>();
+  filled = 0;
+  riskUntil = -1;
   exitPeak = new Map<string, number>();
   exitStep = new Map<string, number>();
-  reclaimCount = new Map<string, number>();
-  rotUntil = -1;
+  prev = new Map<string, Snap>();
+  prevMarket: [number, number, number, number, number] = [0, 0, 0, 0, 0]; // avg4, avg12, br4, avg32, avgEr
+  lossStreak = 0;
+  streakUntil = -1;
 
-  state(asset: string): AssetState {
-    let st = this.assets.get(asset);
-    if (st === undefined) this.assets.set(asset, (st = newAsset()));
-    return st;
+  st(a: string): AssetState {
+    let s = this.assets.get(a);
+    if (s === undefined) {
+      s = newAsset();
+      this.assets.set(a, s);
+    }
+    return s;
   }
 
   equity(): bigint {
     let e = this.btc;
-    for (const st of this.assets.values()) if (st.qty > 0n) e += value(st.qty, st.latest);
+    for (const s of this.assets.values()) if (s.qty > 0n) e += value(s.qty, s.latest);
     return e;
   }
-
   exposure(): number {
     const e = this.equity();
     if (e <= 0n) return 0;
-    let held = 0n;
-    for (const st of this.assets.values()) if (st.qty > 0n) held += value(st.qty, st.latest);
-    return Number(held) / Number(e);
+    let v = 0n;
+    for (const s of this.assets.values()) if (s.qty > 0n) v += value(s.qty, s.latest);
+    return Number(v) / Number(e);
   }
-
-  satExposure(): number {
+  weight(s: AssetState): number {
     const e = this.equity();
-    if (e <= 0n) return 0;
-    let held = 0n;
-    for (const st of this.assets.values()) if (st.qty > 0n && st.sat) held += value(st.qty, st.latest);
-    return Number(held) / Number(e);
+    if (e <= 0n || s.qty <= 0n) return 0;
+    return Number(value(s.qty, s.latest)) / Number(e);
   }
-
-  reservedBtc(): bigint {
+  reserved(): bigint {
     let r = 0n;
-    for (const st of this.assets.values())
-      if (st.pending !== null && st.pending.side === 'buy') r += st.pending.amount;
+    for (const s of this.assets.values())
+      if (s.pending !== null && s.pending.side === 'buy') r += s.pending.amt;
     return r;
   }
 
-  /** Apply this asset's pending order if it fills at this candle's open. */
-  applyPending(st: AssetState, candle: Candle): void {
-    const pend = st.pending;
-    st.pending = null;
+  applyPending(s: AssetState, t: number, o: bigint, c: bigint): void {
+    const pend = s.pending;
+    s.pending = null;
     if (pend === null) return;
-    if (candle.t !== pend.t + STEP_MS) return; // no candle at the next step: rejected
+    if (t !== pend.t + STEP_MS) return; // no candle at the next step: the order lapses
     if (pend.side === 'buy') {
-      const qty = (afterFee(pend.amount) * P) / candle.o;
-      if (qty <= 0n) return;
-      this.btc -= pend.amount;
-      if (st.qty === 0n) {
-        st.entryStep = this.step;
-        st.entryClose = Number(candle.c) / Number(P);
-        st.peakClose = st.entryClose;
-        st.adds = 0;
-        st.lastAddStep = this.step;
+      const q = (afterFee(pend.amt) * P) / o;
+      if (q <= 0n) return;
+      this.btc -= pend.amt;
+      if (s.qty === 0n) {
+        s.entryStep = this.step;
+        s.entryClose = Number(c) / 1e12;
+        s.peak = s.entryClose;
+        s.adds = 0;
+        s.lastAdd = this.step - 1;
+        s.derisked = false;
+        s.negStreak = 0;
+        s.rollStreak = 0;
       }
-      st.qty += qty;
-      this.filledTrades += 1;
+      s.qty += q;
+      this.filled += 1;
     } else {
-      this.btc += afterFee(value(pend.amount, candle.o));
-      st.qty -= pend.amount;
-      this.filledTrades += 1;
-      if (st.qty <= 0n) {
-        st.qty = 0n;
-        st.probe = false;
-        st.sat = false;
+      this.btc += afterFee(value(pend.amt, o));
+      s.qty -= pend.amt;
+      this.filled += 1;
+      if (s.qty <= 0n) {
+        s.qty = 0n;
+        s.probe = false;
+        s.mode = '';
+        s.derisked = false;
+        s.stopExit = false;
       }
     }
   }
 
-  momentum(st: AssetState, n: number): number {
-    const h = st.closes;
+  ret(s: AssetState, n: number): number {
+    const h = s.closes;
     if (h.length <= n) return 0;
     return h[h.length - 1] / h[h.length - 1 - n] - 1;
   }
-
-  /** Kaufman efficiency ratio: |net move| / sum |step moves| over n steps (1 = perfectly smooth trend). */
-  effRatio(st: AssetState, n: number): number {
-    const h = st.closes;
+  vol(s: AssetState, n = 24): number {
+    const h = s.closes;
+    const m = Math.min(h.length - 1, n);
+    if (m < 4) return PR.vol_ref;
+    const rets: number[] = [];
+    for (let i = h.length - m; i < h.length; i++) rets.push(Math.log(h[i] / h[i - 1]));
+    const mu = rets.reduce((a, b) => a + b, 0) / rets.length;
+    const varr = rets.reduce((a, r) => a + (r - mu) * (r - mu), 0) / rets.length;
+    return Math.max(Math.sqrt(varr), 1e-4);
+  }
+  er(s: AssetState, n = 16): number {
+    const h = s.closes;
     if (h.length <= n) return 0;
     let path = 0;
     for (let i = h.length - n; i < h.length; i++) path += Math.abs(h[i] - h[i - 1]);
-    return path <= 0 ? 0 : Math.abs(h[h.length - 1] - h[h.length - 1 - n]) / path;
+    return path > 0 ? Math.abs(h[h.length - 1] - h[h.length - 1 - n]) / path : 0;
+  }
+  score(s: AssetState): number {
+    const v = this.vol(s);
+    return 0.55 * (this.ret(s, 12) / (v * Math.sqrt(12))) + 0.45 * (this.ret(s, 4) / (v * 2));
   }
 
-  volatility(st: AssetState): number {
-    const h = st.closes;
-    const n = Math.min(h.length - 1, VOL_N);
-    if (n < 4) return VOL_REF;
-    let mean = 0;
-    const rets: number[] = [];
-    for (let i = h.length - n; i < h.length; i++) {
-      const r = Math.log(h[i] / h[i - 1]);
-      rets.push(r);
-      mean += r;
-    }
-    mean /= rets.length;
-    let varSum = 0;
-    for (const r of rets) varSum += (r - mean) ** 2;
-    return Math.sqrt(varSum / rets.length);
-  }
-
-  uptrendCount(): { up: number; tot: number } {
-    let up = 0;
-    let tot = 0;
-    for (const st of this.assets.values()) {
-      if (st.closes.length >= WARMUP && st.emaF !== null && st.emaS !== null) {
-        tot += 1;
-        if (st.emaF > st.emaS) up += 1;
-      }
-    }
-    return { up, tot };
-  }
-
-  longMomentumOk(st: AssetState): boolean {
-    if (st.closes.length <= LONG_N) return true;
-    if (this.momentum(st, LONG_N) < LONG_MIN) return false;
-    let sum = 0;
-    let cnt = 0;
-    for (const s of this.assets.values()) {
-      if (s.closes.length > LONG_N) {
-        sum += this.momentum(s, LONG_N);
-        cnt += 1;
-      }
-    }
-    return cnt === 0 || sum / cnt >= LONG_AVG_MIN;
-  }
-
-  avgM12(): number {
-    let sum = 0;
-    let cnt = 0;
-    for (const s of this.assets.values()) {
-      if (s.closes.length > MOM_N) {
-        sum += this.momentum(s, MOM_N);
-        cnt += 1;
-      }
-    }
-    return cnt === 0 ? 0 : sum / cnt;
-  }
-
-  /** Leader by MOM_N momentum on the previous step's cross-section (all assets aligned). */
-  leader(): { asset: string | null; m12: number } {
-    let best: string | null = null;
-    let bestM = -Infinity;
-    if (this.prevM12.size > 0) {
-      for (const [a, m] of this.prevM12) {
-        if (m > bestM) {
-          bestM = m;
-          best = a;
-        }
-      }
-      return { asset: best, m12: bestM };
-    }
+  snapshot(): void {
+    const snap = new Map<string, Snap>();
     for (const [a, s] of this.assets) {
-      if (s.closes.length > MOM_N) {
-        const m = this.momentum(s, MOM_N);
-        if (m > bestM) {
-          bestM = m;
-          best = a;
-        }
+      if (s.closes.length > 12) {
+        snap.set(a, {
+          score: this.score(s), r4: this.ret(s, 4), r12: this.ret(s, 12),
+          r32: this.ret(s, 32), vol: this.vol(s), er: this.er(s),
+        });
       }
     }
-    return { asset: best, m12: best === null ? 0 : bestM };
-  }
-
-  leaderGain(): number {
-    const { asset } = this.leader();
-    if (asset === null) return 0;
-    const st = this.assets.get(asset);
-    if (st === undefined || st.qty === 0n || st.entryClose <= 0 || st.closes.length === 0) return 0;
-    return st.closes[st.closes.length - 1] / st.entryClose - 1;
-  }
-
-  tryBuy(st: AssetState, t: number, size: number): Decision {
-    size = Math.max(20, Math.min(100, Math.floor(size)));
-    const e = this.equity();
-    let spend = (e * BigInt(size)) / 100n;
-    if (spend > this.btc - this.reservedBtc()) {
-      size = 20;
-      spend = (e * 20n) / 100n;
-      if (spend > this.btc - this.reservedBtc()) return HOLD;
+    if (snap.size > 0) {
+      const xs = [...snap.values()];
+      const avg = (f: (x: Snap) => number) => xs.reduce((acc, x) => acc + f(x), 0) / xs.length;
+      this.prevMarket = [
+        avg((x) => x.r4), avg((x) => x.r12),
+        xs.filter((x) => x.r4 > 0).length,
+        avg((x) => x.r32), avg((x) => x.er),
+      ];
     }
-    st.pending = { side: 'buy', amount: spend, t };
+    this.prev = snap;
+  }
+
+  targetWeights(regimeTarget: number): Map<string, number> {
+    const raw = new Map<string, number>();
+    for (const [a, x] of this.prev) {
+      raw.set(a, Math.pow(Math.max(x.score - PR.w_soft, 0), 0.75) * Math.sqrt(PR.vol_ref / Math.max(x.vol, 1e-4)));
+    }
+    if (raw.size > 0) {
+      let lead = '';
+      let best = -Infinity;
+      for (const [a, v] of raw) if (v > best) { best = v; lead = a; }
+      raw.set(lead, (raw.get(lead) as number) * 1.5);
+    }
+    let tot = 0;
+    for (const v of raw.values()) tot += v;
+    if (tot <= 0) return new Map();
+    const w = new Map<string, number>();
+    for (const [a, v] of raw) w.set(a, (regimeTarget * v) / tot);
+    let excess = 0;
+    for (const [a, v] of w) {
+      if (v > PR.cap_asset) {
+        excess += v - PR.cap_asset;
+        w.set(a, PR.cap_asset);
+      }
+    }
+    if (excess > 0) {
+      const unc = [...w.entries()].filter(([, v]) => v < PR.cap_asset).map(([a]) => a);
+      if (unc.length > 0) {
+        const share = excess / unc.length;
+        for (const a of unc) w.set(a, Math.min(PR.cap_asset, (w.get(a) as number) + share));
+      }
+    }
+    return w;
+  }
+
+  tryBuy(s: AssetState, t: number, sizeIn: number): Decision | null {
+    let size = sizeIn;
+    if (this.step < this.riskUntil) size = Math.max(20, Math.trunc(size * 0.6));
+    const vols: number[] = [];
+    for (const x of this.assets.values()) if (x.closes.length >= 25) vols.push(this.vol(x));
+    if (vols.length > 0) {
+      const mv = vols.reduce((a, b) => a + b, 0) / vols.length;
+      if (mv > 0.004) size = Math.max(20, Math.trunc((size * 0.004) / mv)); // vol-target: shrink entries when the tape is wild
+    }
+    size = Math.max(20, Math.min(100, Math.trunc(size)));
+    const e = this.equity();
+    const avail = this.btc - this.reserved();
+    if (floorDiv(e * BigInt(size), 100n) > avail) {
+      size = e > 0n ? Number(floorDiv(avail * 100n, e)) : 0;
+      if (size < 20) return null;
+    }
+    let spend = floorDiv(e * BigInt(size), 100n);
+    const leftover = avail - spend;
+    if (floorDiv(e, 100n) < leftover && leftover < floorDiv(e * 20n, 100n)) {
+      // deploy stranded sub-20% cash into this buy instead of leaving it idle
+      const size2 = Number(floorDiv((avail - floorDiv(e, 100n)) * 100n, e));
+      if (size2 > size) {
+        size = Math.min(100, size2);
+        spend = floorDiv(e * BigInt(size), 100n);
+      }
+    }
+    s.pending = { side: 'buy', amt: spend, t };
     return { action: 'buy', pct: size };
   }
 
-  sellAll(st: AssetState, t: number, asset: string): Decision {
-    this.exitPeak.set(asset, st.peakClose);
+  sellAll(s: AssetState, t: number, asset: string): Decision {
+    this.exitPeak.set(asset, s.peak);
     this.exitStep.set(asset, this.step);
-    const lastClose = st.closes[st.closes.length - 1];
-    // A winning main-position exit opens a rotation window for the next leg.
-    if (!st.sat && st.entryClose > 0 && lastClose > st.entryClose) this.rotUntil = this.step + ROT_WINDOW;
-    st.pending = { side: 'sell', amount: st.qty, t };
-    const losing = st.entryClose > 0 && lastClose < st.entryClose;
-    st.cooldownUntil = this.step + (losing ? LOSS_COOLDOWN : COOLDOWN);
+    s.pending = { side: 'sell', amt: s.qty, t };
+    const losing = s.entryClose > 0 && s.closes[s.closes.length - 1] < s.entryClose * 1.006;
+    const cd = s.mode === 'dip' ? (s.stopExit ? 8 : 3) : losing ? PR.loss_cooldown : PR.cooldown;
+    s.cooldownUntil = this.step + cd;
+    if (!s.probe && s.mode !== 'dip') {
+      if (losing) {
+        this.lossStreak += 1;
+        if (this.lossStreak >= PR.streak_max) {
+          this.streakUntil = this.step + PR.streak_cool;
+          this.lossStreak = 0;
+        }
+      } else {
+        this.lossStreak = 0;
+      }
+    }
     return { action: 'sell', pct: 100 };
   }
 
-  decide(candle: Candle): Decision {
-    const st = this.state(candle.asset);
-    if (candle.t !== this.curT) {
-      // Snapshot the cross-section through the previous step before this step's candles land.
-      this.prevM12.clear();
-      for (const [a, s] of this.assets) if (s.closes.length > MOM_N) this.prevM12.set(a, this.momentum(s, MOM_N));
-      this.curT = candle.t;
+  sellFrac(s: AssetState, t: number, frac: number): Decision | null {
+    const w = this.weight(s);
+    const pct = Math.max(20, Math.min(100, pyRound(frac * w * 100)));
+    const e = this.equity();
+    const want = floorDiv(e * BigInt(pct), 100n);
+    let q = s.latest > 0n ? (want * P) / s.latest : 0n;
+    if (q <= 0n) return null;
+    if (q >= s.qty) q = s.qty;
+    s.pending = { side: 'sell', amt: q, t };
+    return { action: 'sell', pct };
+  }
+
+  decide(asset: string, t: number, o: bigint, c: bigint): Decision {
+    const s = this.st(asset);
+    if (t !== this.curT) {
+      this.snapshot();
+      this.curT = t;
       this.step += 1;
     }
-    this.applyPending(st, candle);
-    st.latest = candle.c;
-    const cf = Number(candle.c) / Number(P);
-    st.closes.push(cf);
-    const af = 2 / (EMA_FAST + 1);
-    const asl = 2 / (EMA_SLOW + 1);
-    if (st.emaF === null || st.emaS === null) {
-      st.emaF = cf;
-      st.emaS = cf;
+    this.applyPending(s, t, o, c);
+    s.latest = c;
+    const cf = Number(c) / 1e12;
+    s.closes.push(cf);
+    const a12 = 2 / 13;
+    const a32 = 2 / 33;
+    if (s.ema12 === null || s.ema32 === null) {
+      s.ema12 = cf;
+      s.ema32 = cf;
     } else {
-      st.emaF += af * (cf - st.emaF);
-      st.emaS += asl * (cf - st.emaS);
+      s.ema12 += a12 * (cf - s.ema12);
+      s.ema32 += a32 * (cf - s.ema32);
     }
     const eq = Number(this.equity());
     if (eq > this.eqPeak) this.eqPeak = eq;
-    // Breaker expiry resets the drawdown peak, so a tripped breaker cannot lock the bot out forever.
     if (this.breakerUntil >= 0 && this.step >= this.breakerUntil) {
       this.eqPeak = eq;
       this.breakerUntil = -1;
     }
     const dd = this.eqPeak > 0 ? (this.eqPeak - eq) / this.eqPeak : 0;
-    return st.qty > 0n ? this.managePosition(st, candle.t, cf, dd, candle.asset) : this.considerEntry(st, candle.t, cf, dd, candle.asset);
-  }
-
-  managePosition(st: AssetState, t: number, cf: number, dd: number, asset: string): Decision {
-    if (this.switchOut === asset) {
-      this.switchOut = null;
-      return this.sellAll(st, t, asset);
-    }
-    if (cf > st.peakClose) st.peakClose = cf;
-    const age = this.step - st.entryStep;
-    const endHold = !st.probe && this.step >= END_HOLD_STEP;
-    let stop = st.probe
-      ? PROBE_STOP
-      : Math.min(STOP_MAX, Math.max(STOP_MIN, STOP_VOL_MULT * this.volatility(st)));
-    // Tighten the trailing stop as the position's gain grows (protects the score multiplier).
-    if (!st.probe) {
-      const gain = st.peakClose / st.entryClose - 1;
-      if (gain > 0) stop = Math.max(LOCK_FLOOR, stop - gain * LOCK_TIGHTEN);
-    }
-    const hardHit = !st.probe && cf < st.entryClose * (1 - (endHold ? HARD_STOP_END : HARD_STOP));
-    const breakerHit = dd > BREAKER_HARD;
-    if (breakerHit) this.breakerUntil = this.step + BREAKER_COOL;
-    if (endHold) {
-      // End of window: only catastrophic exits; the ledger close-sale prices the rest.
-      if (hardHit || breakerHit || cf < st.peakClose * (1 - END_PEAK_STOP)) return this.sellAll(st, t, asset);
+    try {
+      const dec = s.qty > 0n ? this.manage(s, t, cf, dd, asset) : this.entry(s, t, cf, dd, asset);
+      return dec ?? HOLD;
+    } catch {
       return HOLD;
     }
-    let exitNow = false;
-    if (cf < st.peakClose * (1 - stop)) exitNow = true;
-    if (hardHit) exitNow = true;
-    if (st.emaF !== null && st.emaS !== null && st.emaF < st.emaS * (1 - EXIT_EMA_EPS)) exitNow = true;
-    if (this.momentum(st, MOM_EXIT_N) < MOM_EXIT_MIN) exitNow = true;
-    if (age >= ER_EXIT_MIN_HOLD && this.effRatio(st, ER_N) < ER_EXIT_MIN) exitNow = true;
-    if (age >= TIME_STOP && cf < st.entryClose * (1 + TIME_STOP_MIN_GAIN)) exitNow = true;
-    // Rotation: leave a fading holding when another asset is much stronger.
-    if (!st.probe) {
-      const mine = this.momentum(st, ROT_N);
-      if (mine < 0) {
-        for (const s of this.assets.values()) {
-          if (s !== st && s.closes.length > ROT_N && this.momentum(s, ROT_N) > mine + ROT_GAP) {
-            exitNow = true;
-            break;
+  }
+
+  strongIgnition(): boolean {
+    const [avg4, avg12, br4] = this.prevMarket;
+    return avg4 >= PR.strong_r4 && avg12 >= PR.strong_r12 && br4 >= PR.ign_breadth;
+  }
+  weakIgnition(): boolean {
+    const [avg4, avg12, br4] = this.prevMarket;
+    return avg4 >= PR.ign_r4 && avg12 >= PR.ign_r12 && br4 >= PR.ign_breadth;
+  }
+  ignition(): boolean {
+    return this.strongIgnition() || this.weakIgnition();
+  }
+
+  manage(s: AssetState, t: number, cf: number, dd: number, asset: string): Decision | null {
+    if (cf > s.peak) s.peak = cf;
+    const age = this.step - s.entryStep;
+    const v = this.vol(s);
+    const gain = s.entryClose > 0 ? cf / s.entryClose - 1 : 0;
+    const gainPeak = s.entryClose > 0 ? s.peak / s.entryClose - 1 : 0;
+    const sc = this.score(s);
+    const endHold = this.step >= PR.end_hold_from && !s.probe;
+    if (dd > PR.breaker_hard) {
+      this.breakerUntil = this.step + PR.breaker_cool;
+      this.riskUntil = this.step + 64;
+      this.lossStreak = 0;
+      return this.sellAll(s, t, asset);
+    }
+    const h = s.closes;
+    const r1 = h.length >= 2 ? h[h.length - 1] / h[h.length - 2] - 1 : 0;
+    const r2 = h.length >= 3 ? h[h.length - 1] / h[h.length - 3] - 1 : 0;
+    const hs = s.probe ? 0.012 : endHold ? 0.03 : Math.min(Math.max(PR.hard_stop, 5.5 * v), 0.035);
+    if (cf < s.entryClose * (1 - hs)) return this.sellAll(s, t, asset);
+    if (s.mode === 'dip') return this.dipManage(s, t, cf, asset);
+    if (r2 < PR.shock_full || r1 < PR.shock1 - 0.008) return this.sellAll(s, t, asset);
+    if (r1 < PR.shock1 || r2 < PR.shock2) {
+      if (endHold) {
+        // late window: hold through noise, the close-sale prices it
+      } else if (s.derisked) {
+        return this.sellAll(s, t, asset);
+      } else {
+        s.derisked = true;
+        s.deriskStep = this.step;
+        return this.sellFrac(s, t, 0.5);
+      }
+    }
+    if (s.derisked && this.step > s.deriskStep) {
+      if (
+        this.step >= s.deriskStep + 2 &&
+        ((sc < 0.65 && this.ret(s, 4) < 0 && this.ret(s, 12) < 0.016) || (sc < 0 && this.ret(s, 12) < 0))
+      ) {
+        return this.sellAll(s, t, asset);
+      }
+      if (this.ret(s, 4) > 0.004 && sc > 0.8) s.derisked = false;
+    }
+    if (s.mode === 'probe_ign' && this.strongIgnition()) s.mode = 'ign';
+    if (endHold) {
+      // late window: hold winners to the close-sale; adds only on strong score
+      if (sc > 1.2 && this.step < 280 && this.step - s.lastAdd >= 2) {
+        const target = this.targetWeights(PR.target_ign);
+        const tw = target.get(asset) ?? 0;
+        const cw = this.weight(s);
+        if (tw - cw >= 0.05) {
+          const dec = this.tryBuy(s, t, Math.min(28, pyRound((tw - cw) * 100)));
+          if (dec !== null) {
+            s.adds += 1;
+            s.lastAdd = this.step;
           }
+          return dec;
+        }
+      }
+      return null;
+    }
+    let trail = Math.min(Math.max(PR.trail_mult * v, PR.trail_min), PR.trail_max);
+    if (s.probe) trail = 0.012;
+    if (cf < s.peak * (1 - trail - 0.012)) return this.sellAll(s, t, asset);
+    if (cf < s.peak * (1 - trail) && (sc < 0.5 || this.ret(s, 4) < -0.002)) {
+      if (s.derisked) return this.sellAll(s, t, asset);
+      s.derisked = true;
+      s.deriskStep = this.step;
+      return this.sellFrac(s, t, 0.5);
+    }
+    if (gainPeak > 0.02 && cf < s.entryClose * 1.003 && sc < 0.5) return this.sellAll(s, t, asset);
+    // fast-fail: unconfirmed ignition/trend that is dead after a few steps
+    if ((s.mode === 'ign' || s.mode === 'trend' || s.mode === 'probe_ign') && age >= 4 && gain < 0 && sc < 0.8 && this.ret(s, 12) < 0.012) {
+      return this.sellAll(s, t, asset);
+    }
+    // stall exit: an ignition/trend that goes nowhere for 14 steps frees the capital
+    if ((s.mode === 'ign' || s.mode === 'trend' || s.mode === 'probe_ign') && age >= 14 && gain < 0.006 && sc < 0.8) {
+      return this.sellAll(s, t, asset);
+    }
+    // rollover profit-take: graduated (half first, rest on persistence)
+    const others12: number[] = [];
+    for (const [a2, x] of this.prev) if (a2 !== asset) others12.push(x.r12);
+    const othersAvg = others12.length > 0 ? others12.reduce((a, b) => a + b, 0) / others12.length : 0;
+    const rollPxOk = othersAvg >= 0.008 ? cf < (s.ema32 as number) * 1.008 : cf < (s.ema12 as number) * 1.006;
+    if (gain > PR.roll_gain && this.ret(s, 4) < 0 && sc < PR.roll_score && this.ret(s, 12) < PR.roll_r12 && rollPxOk) {
+      s.rollStreak += 1;
+      if (s.rollStreak >= 2) {
+        if (s.derisked) return this.sellAll(s, t, asset);
+        s.derisked = true;
+        s.deriskStep = this.step;
+        s.rollStreak = 0;
+        return this.sellFrac(s, t, 0.5);
+      }
+    } else {
+      s.rollStreak = 0;
+    }
+    s.negStreak = sc < 0 ? s.negStreak + 1 : 0;
+    if (s.negStreak >= 2 && this.ret(s, 12) < 0 && age >= 6) return this.sellAll(s, t, asset);
+    if (age >= PR.time_stop && gain < 0.004) return this.sellAll(s, t, asset);
+    if (age >= 8 && sc < 0) {
+      for (const [a2, x] of this.prev) {
+        if (a2 !== asset && x.score > 1.8 && (this.assets.get(a2) as AssetState).qty === 0n) {
+          return this.sellAll(s, t, asset);
         }
       }
     }
-    if (breakerHit) exitNow = true;
-    if (exitNow) return this.sellAll(st, t, asset);
-    if (dd > BREAKER_SOFT) return HOLD; // soft breaker: no adds into a drawdown
-    // Pyramid adds: ladder rungs at increasing gains above the entry close. Satellites add only once the
-    // leader is gone or they have become near-leader themselves.
-    let satBlock = false;
-    if (st.sat) {
-      const lead = this.leader();
-      const leadSt = lead.asset === null ? undefined : this.assets.get(lead.asset);
-      const leadHeld = lead.asset !== null && lead.asset !== asset && leadSt !== undefined && leadSt.qty > 0n;
-      const near = this.momentum(st, MOM_N) >= lead.m12 - CONC_MARGIN;
-      satBlock = leadHeld && !near;
-    }
-    const addAge = this.avgM12() >= WAIVER_AVG_M12 ? 1 : ADD_MIN_AGE;
-    const rung = ADD_MIN_GAIN + st.adds * ADD_RUNG_STEP;
+    // pullback add: buy a 1.5% dip inside a winning trend
     if (
-      !st.probe &&
-      !satBlock &&
-      st.adds < MAX_ADDS &&
-      this.step - st.lastAddStep >= addAge &&
-      this.step < TOTAL_STEPS - NO_ENTRY_TAIL &&
-      this.momentum(st, MOM_N) > 0 &&
-      cf > st.entryClose * (1 + rung) &&
-      this.exposure() < MAX_EXPOSURE
+      !s.probe && (s.mode === 'ign' || s.mode === 'trend') && gain > 0.01 && cf < s.peak * 0.985 &&
+      sc > 0.8 && this.step - s.lastAdd >= 6 && this.exposure() < 0.98 && dd <= PR.breaker_soft
     ) {
-      const dec = this.tryBuy(st, t, ADD_SIZE);
-      if (dec.action === 'buy') {
-        st.adds += 1;
-        st.lastAddStep = this.step;
+      const dec = this.tryBuy(s, t, 20);
+      if (dec !== null) {
+        s.adds += 1;
+        s.lastAdd = this.step;
       }
       return dec;
     }
-    return HOLD;
-  }
-
-  /** The full entry signal, with market-thrust waivers for the two slowest conditions. */
-  signalOk(st: AssetState, cf: number): boolean {
-    const n = st.closes.length;
-    if (st.emaF === null || st.emaS === null) return false;
-    if (st.emaF <= st.emaS || cf <= st.emaS) return false;
-    if (st.emaF / st.emaS - 1 < SPREAD_MIN) return false;
-    const thrustMkt = this.avgM12() >= WAIVER_AVG_M12;
-    const er24 = this.effRatio(st, ER_N);
-    if (er24 < ER_MIN) {
-      // Thrust substitute: a strong 3-hour efficiency ratio over a non-collapsed 6-hour one.
-      if (!(thrustMkt && this.effRatio(st, MOM_N) >= WAIVER_ER12_MIN && er24 >= WAIVER_ER24_FLOOR)) return false;
-    }
-    {
-      let sum = 0;
-      let cnt = 0;
-      for (const s of this.assets.values())
-        if (s.closes.length > ER_N) {
-          sum += this.effRatio(s, ER_N);
-          cnt += 1;
+    // adds toward target
+    if (!s.probe && this.step < TOTAL - 8 && this.step >= this.breakerUntil) {
+      const ign = this.ignition();
+      const target = this.targetWeights(ign ? PR.target_ign : PR.target_trend);
+      const tw = target.get(asset) ?? 0;
+      const cw = this.weight(s);
+      const [avg4] = this.prevMarket;
+      const gap = ign && avg4 > 0.008 ? 1 : 2;
+      if (this.step - s.lastAdd < gap) return null;
+      if (s.converted && gain < 0.012) return null;
+      let confirmed: boolean;
+      if (s.mode === 'probe_ign') {
+        confirmed = sc > 1.8 && gain > 0.005;
+      } else if (age <= 6) {
+        confirmed = avg4 > 0.004 && sc > 1.2;
+      } else {
+        confirmed =
+          (sc > 0.8 && this.ret(s, 4) > -0.003 && gain >= 0.004) ||
+          (s.mode === 'trend' && sc > 0.3 && this.er(s, 32) > 0.4 && gain > 0);
+      }
+      let softBlock = dd > PR.breaker_soft && !(gain > 0.015 && sc > 1.2);
+      if (this.step < this.streakUntil && !(gain > 0.015 && sc > 1.2)) softBlock = true;
+      if (!softBlock && confirmed && tw - cw >= 0.05 && cf > s.entryClose * 0.998 && s.adds < 5) {
+        let addSize = Math.min(28, pyRound((tw - cw) * 100));
+        if (tw - cw >= 0.15 && sc > 1.2) addSize = Math.max(addSize, 25);
+        const eNow = this.equity();
+        const availNow = this.btc - this.reserved();
+        let othersNeed = false;
+        for (const [a2, x2] of this.assets) {
+          if (a2 !== asset && (target.get(a2) ?? 0) - this.weight(x2) >= 0.15) othersNeed = true;
         }
-      if (cnt > 0 && sum / cnt < ER_AVG_MIN) {
-        let sum12 = 0;
-        let cnt12 = 0;
-        for (const s of this.assets.values())
-          if (s.closes.length > MOM_N) {
-            sum12 += this.effRatio(s, MOM_N);
-            cnt12 += 1;
-          }
-        if (!(thrustMkt && cnt12 > 0 && sum12 / cnt12 >= WAIVER_ER12_AVG)) return false;
-      }
-    }
-    if (this.momentum(st, MOM_N) < MOM_MIN) return false;
-    if (this.momentum(st, MOM_SHORT_N) < MOM_SHORT_MIN) return false;
-    if (!this.longMomentumOk(st)) return false;
-    if (n > BREAK_N) {
-      let hi = 0;
-      for (let i = n - 1 - BREAK_N; i < n - 1; i++) if (st.closes[i] > hi) hi = st.closes[i];
-      if (cf < hi * (1 + BREAK_MARGIN)) {
-        // Thrust substitute: strong own momentum stands in for the breakout on a pullback.
-        if (!(thrustMkt && this.momentum(st, MOM_N) >= WAIVER_M12)) return false;
-      }
-    }
-    const { up, tot } = this.uptrendCount();
-    if (tot >= 2 && up < MIN_UP_ASSETS) return false;
-    return true;
-  }
-
-  considerEntry(st: AssetState, t: number, cf: number, dd: number, asset: string): Decision {
-    const n = st.closes.length;
-    if (n < WARMUP) return HOLD;
-    // prize-eligibility fallback: guarantee a filled trade
-    if (this.filledTrades === 0 && this.step >= FALLBACK_STEP) return this.fallbackEntry(st, t);
-    if (this.step >= TOTAL_STEPS - NO_ENTRY_TAIL) return HOLD;
-    if (dd > BREAKER_SOFT && this.breakerUntil < 0) {
-      this.breakerUntil = this.step + BREAKER_COOL;
-      return HOLD;
-    }
-    if (this.step < this.breakerUntil) return HOLD;
-    const lead = this.leader();
-    const isLeader = asset === lead.asset;
-    // Reclaim re-entry: two closes back above the exit peak under market thrust repair a shakeout.
-    const exitPeak = this.exitPeak.get(asset);
-    if (exitPeak !== undefined && this.step - (this.exitStep.get(asset) ?? -99) <= RECLAIM_WINDOW) {
-      const ok =
-        cf > exitPeak &&
-        (isLeader || this.momentum(st, MOM_N) >= lead.m12 - RECLAIM_MARGIN) &&
-        this.avgM12() >= WAIVER_AVG_M12;
-      const count = ok ? (this.reclaimCount.get(asset) ?? 0) + 1 : 0;
-      this.reclaimCount.set(asset, count);
-      if (ok && count >= RECLAIM_CONFIRM && this.exposure() < MAX_EXPOSURE) {
-        const dec = this.tryBuy(st, t, RECLAIM_SIZE);
-        if (dec.action === 'buy') {
-          st.sat = false;
-          this.exitPeak.delete(asset);
-          this.reclaimCount.set(asset, 0);
+        if (othersNeed && availNow - floorDiv(eNow * BigInt(addSize), 100n) < floorDiv(eNow * 20n, 100n)) {
+          addSize = Number(floorDiv((availNow - floorDiv(eNow * 20n, 100n)) * 100n, eNow));
+          if (addSize < 20) return null;
+        }
+        const dec = this.tryBuy(s, t, addSize);
+        if (dec !== null) {
+          s.adds += 1;
+          s.lastAdd = this.step;
         }
         return dec;
       }
-      if (ok) return HOLD;
     }
-    const waived = this.step <= (this.switchIn.get(asset) ?? -1);
-    if (this.step < st.cooldownUntil && !waived) return HOLD;
-    if (!this.signalOk(st, cf)) {
-      st.streak = 0;
-      return HOLD;
-    }
-    st.streak += 1;
-    if (st.streak < PERSIST_K) return HOLD;
-    // Qualified. Near-leader assets enter at full size; weaker qualifiers are satellites. A qualified
-    // asset blocked only by capital/slot gates stays primed (streak = PERSIST_K - 1) instead of
-    // re-proving persistence from scratch.
-    const m12 = this.momentum(st, MOM_N);
-    let near = m12 >= lead.m12 - CONC_MARGIN;
-    if (!near && this.step <= this.rotUntil && this.prevM12.size > 0) {
-      const ranked = [...this.prevM12.values()].sort((a, b) => b - a);
-      if (ranked.length >= 2 && (this.prevM12.get(asset) ?? -Infinity) >= ranked[1] - ROT_TOP2_MARGIN) near = true;
-    }
-    const { up } = this.uptrendCount();
-    const vol = this.volatility(st);
-    let size = SIZE_BASE * (VOL_REF / Math.max(vol, 1e-9)) ** VOL_POW;
-    if (size > SIZE_BASE) size = SIZE_BASE;
-    if (up >= 3) size *= BREADTH_BOOST;
-    size = Math.max(20, Math.min(SIZE_MAX, Math.floor(size)));
-    if (!near) {
-      size = Math.min(size, SAT_SIZE);
-      const slotFree = this.satExposure() < SAT_SLOT;
-      const satOk = slotFree && (this.leaderGain() > SAT_LEADER_GAIN || waived || this.exposure() < 0.25);
-      if (!satOk) {
-        // Satellite switch: a much stronger candidate takes the slot from the weakest held satellite.
-        let weakAsset: string | null = null;
-        let weakM = Infinity;
-        for (const [a, s] of this.assets) {
-          if (s.qty > 0n && s.sat) {
-            const m = this.momentum(s, MOM_N);
-            if (m < weakM) {
-              weakM = m;
-              weakAsset = a;
-            }
-          }
-        }
-        if (weakAsset !== null && m12 > weakM + SAT_SWITCH_GAP) {
-          this.switchOut = weakAsset;
-          this.switchIn.set(asset, this.step + 5);
-        }
-        st.streak = PERSIST_K - 1;
-        return HOLD;
+    return null;
+  }
+
+  entry(s: AssetState, t: number, cf: number, dd: number, asset: string): Decision | null {
+    if (s.closes.length < PR.warmup) return null;
+    if (this.filled === 0 && this.step >= PR.fallback_step) return this.fallback(s, t, asset);
+    if (this.step >= PR.end_no_entry) return null;
+    if (this.step < this.breakerUntil) return null;
+    const sc = this.score(s);
+    const [avg4, avg12, , , avgEr] = this.prevMarket;
+    if (this.step < this.streakUntil) {
+      if (this.strongIgnition() && sc >= 1.2) {
+        this.streakUntil = -1;
+        this.lossStreak = 0;
+      } else {
+        return null;
       }
-    } else if (this.exposure() >= MAX_EXPOSURE) {
-      st.streak = PERSIST_K - 1;
-      return HOLD;
     }
-    const dec = this.tryBuy(st, t, size);
-    if (dec.action === 'buy') {
-      st.sat = !near;
-      st.streak = 0;
+    // soft DD block, overridden only by strong fresh ignition
+    if (dd > PR.breaker_soft && !(this.strongIgnition() && sc >= 1.2)) return null;
+    let reclaim = false;
+    const ep = this.exitPeak.get(asset);
+    if (
+      ep !== undefined && this.step - (this.exitStep.get(asset) ?? -99) <= 10 &&
+      cf > ep && sc > 1.6 && this.strongIgnition()
+    ) {
+      reclaim = true;
+    }
+    if (this.step < s.cooldownUntil && !reclaim) return null;
+    const trendOk =
+      sc >= PR.trend_score && this.ret(s, 12) >= PR.trend_r12 && this.er(s) >= PR.trend_er &&
+      avg12 >= PR.trend_avg12 && (s.ema12 as number) > (s.ema32 as number);
+    s.streak = trendOk ? s.streak + 1 : 0;
+    let mode = '';
+    const erOk = avgEr >= PR.er_avg_min || this.er(s) >= 0.35;
+    const ownThrust = this.ret(s, 4) >= PR.ign_own_r4 && avg4 >= PR.ign_prev_r4 && avg12 >= 0.006 && sc >= 1.2;
+    if (this.strongIgnition() && sc >= PR.ign_score && erOk) {
+      mode = 'ign';
+    } else if (reclaim && erOk) {
+      mode = 'reclaim';
+    } else if ((this.weakIgnition() && sc >= PR.ign_score && erOk) || (ownThrust && erOk)) {
+      mode = 'probe_ign';
+    } else if (s.streak >= PR.trend_persist) {
+      mode = 'trend';
+    } else if (
+      s.closes.length > 96 && this.ret(s, 96) > 0.012 && this.er(s, 32) > 0.4 && this.ret(s, 4) > 0.003 &&
+      s.ema12 !== null && s.ema32 !== null && s.ema12 > s.ema32 && avg12 > 0.002 && sc > 0.3
+    ) {
+      mode = 'trend'; // steady grind: efficiency-ratio trend without a thrust bar
+    }
+    if (mode === '') {
+      if (PR.dip_on) return this.dipEntry(s, t, cf, asset);
+      return null;
+    }
+    const target = this.targetWeights(mode === 'ign' || mode === 'probe_ign' ? PR.target_ign : PR.target_trend);
+    let tw = target.get(asset) ?? 0;
+    if (mode === 'ign') {
+      tw = tw > 0 ? Math.min(tw, PR.ign_stage) : PR.ign_stage;
+    } else if (mode === 'probe_ign') {
+      tw = 0.2;
+    } else if (mode === 'trend') {
+      tw = tw > 0 ? Math.min(tw, PR.trend_stage) : PR.trend_stage;
     } else {
-      st.streak = PERSIST_K - 1;
+      tw = tw > 0 ? Math.min(Math.max(tw, PR.reclaim_size), 0.3) : PR.reclaim_size;
+    }
+    if (tw < PR.min_weight && mode !== 'reclaim') {
+      const ranked = [...this.prev.entries()].sort((a, b) => b[1].score - a[1].score);
+      if (ranked.length === 0 || ranked[0][0] !== asset) return null;
+      tw = Math.max(tw, 0.22);
+    }
+    const dec = this.tryBuy(s, t, pyRound(tw * 100));
+    if (dec !== null) {
+      s.mode = mode;
+      s.streak = 0;
     }
     return dec;
   }
 
-  /** Late-window probe so the entry is prize-eligible (needs at least one filled trade). */
-  fallbackEntry(st: AssetState, t: number): Decision {
-    if (this.step >= TOTAL_STEPS - 2) return HOLD;
-    if (this.exposure() >= MAX_EXPOSURE) return HOLD;
-    // only probe the relatively strongest asset
-    let best = -Infinity;
-    for (const s of this.assets.values())
-      if (s.closes.length > MOM_N) best = Math.max(best, this.momentum(s, MOM_N));
-    if (best === -Infinity || this.momentum(st, MOM_N) < best) return HOLD;
-    const loosened =
-      st.emaF !== null && st.emaS !== null && st.emaF > st.emaS && this.momentum(st, MOM_N) > FALLBACK_MOM_MIN;
-    if (!loosened && this.step < HARD_FALLBACK_STEP) return HOLD;
-    const dec = this.tryBuy(st, t, PROBE_SIZE);
-    if (dec.action === 'buy') st.probe = true;
+  sma(s: AssetState, n = 20): number {
+    const h = s.closes;
+    if (h.length < n) return h.length > 0 ? h[h.length - 1] : 0;
+    let sum = 0;
+    for (let i = h.length - n; i < h.length; i++) sum += h[i];
+    return sum / n;
+  }
+
+  rangeRegime(s: AssetState): boolean {
+    const n = s.closes.length > 96 ? 96 : s.closes.length > 48 ? 48 : 32;
+    if (s.closes.length <= n) return false;
+    if (Math.abs(this.ret(s, n)) >= 0.04) return false;
+    const avgs: number[] = [];
+    for (const x of this.assets.values()) if (x.closes.length > n) avgs.push(this.ret(x, n));
+    if (avgs.length > 0 && Math.abs(avgs.reduce((a, b) => a + b, 0) / avgs.length) >= 0.025) return false;
+    return true;
+  }
+
+  dipEntry(s: AssetState, t: number, cf: number, asset: string): Decision | null {
+    void asset;
+    if (this.step < s.cooldownUntil) return null;
+    if (!this.rangeRegime(s)) return null;
+    if (this.exposure() >= 0.55) return null;
+    const eq = this.equity();
+    let dipExp = 0;
+    for (const x of this.assets.values()) {
+      if (x.mode === 'dip' && x.qty > 0n) dipExp += this.weight(x);
+      if (x.mode === 'dip' && x.pending !== null && x.pending.side === 'buy') {
+        dipExp += Number(x.pending.amt) / Number(eq);
+      }
+    }
+    if (dipExp >= 0.55) return null;
+    const avg12 = this.prevMarket[1];
+    if (avg12 < -0.016) return null; // market in freefall: no dip-buying
+    const v = this.vol(s);
+    if (v > 0.006) return null; // high-vol chop: dip-buying whipsaws, stand aside
+    const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
+    if (depth >= Math.max(0.01, PR.dip_vol_mult * v)) {
+      s.dipArmedUntil = this.step + 3;
+      s.dipArmedDepth = Math.max(this.step <= s.dipArmedUntil ? s.dipArmedDepth : 0, depth);
+    }
+    if (this.step > s.dipArmedUntil || s.dipArmedDepth < 0.004 || depth < 0) return null;
+    const h = s.closes;
+    const r1 = h.length >= 2 ? h[h.length - 1] / h[h.length - 2] - 1 : 0;
+    const paused =
+      (this.ret(s, 2) >= -0.0035 && (depth >= 0.015 || r1 > 0)) ||
+      r1 > 0.002 ||
+      (depth >= 0.014 && this.ret(s, 2) >= -0.004);
+    if (!paused) return null; // still falling: wait for the pause
+    if (this.score(s) < -1.2) return null;
+    if (depth < 0.01 && this.score(s) <= -0.3) return null; // stale bounce: momentum still falling
+    let size = s.dipArmedDepth >= 0.018 ? 40 : s.dipArmedDepth >= 0.012 ? 35 : s.dipArmedDepth >= 0.01 ? 30 : 25;
+    size = Math.min(size, Math.trunc((0.7 - dipExp) * 100));
+    if (size < 20) return null;
+    const ddNow = this.eqPeak > 0 ? (this.eqPeak - Number(eq)) / this.eqPeak : 0;
+    if (ddNow > 0.005 && s.dipArmedDepth < 0.018) return null;
+    const dec = this.tryBuy(s, t, size);
+    if (dec !== null) {
+      s.mode = 'dip';
+      s.streak = 0;
+    }
     return dec;
   }
+
+  dipManage(s: AssetState, t: number, cf: number, asset: string): Decision | null {
+    const age = this.step - s.entryStep;
+    const gain = s.entryClose > 0 ? cf / s.entryClose - 1 : 0;
+    const v = this.vol(s);
+    const stop = Math.min(0.016, Math.max(PR.dip_stop, 3.0 * v));
+    if (cf < s.entryClose * (1 - stop)) {
+      s.stopExit = true;
+      return this.sellAll(s, t, asset);
+    }
+    const depth = cf > 0 ? this.sma(s, s.closes.length >= 48 ? 48 : 32) / cf - 1 : 0;
+    const sc = this.score(s);
+    if (sc > 1.5 && this.ret(s, 4) > 0.012 && (this.prevMarket[2] >= 2 || this.ret(s, 4) >= 0.016)) {
+      s.mode = 'trend';
+      s.converted = true; // strong thrust: the dip is a trend birth, hold it
+      return null;
+    }
+    if (sc > 1.2 && this.ret(s, 4) > 0.008 && this.prevMarket[1] > 0 && this.prevMarket[2] >= 2 && gain < 0.01) {
+      s.mode = 'trend';
+      s.converted = true; // dip turned into a trend: hand over to trend exits
+      return null;
+    }
+    const timeExit =
+      (age >= 40 || (age >= PR.dip_age && depth < 0.008 && gain <= 0)) &&
+      sc <= 1.0 &&
+      !(sc > 0.3 && this.ret(s, 4) > 0);
+    if (gain >= PR.dip_gain || timeExit || (gain > 0.012 && cf >= this.sma(s, 32) * 0.999)) {
+      return this.sellAll(s, t, asset);
+    }
+    if (this.prevMarket[1] < -0.016) return this.sellAll(s, t, asset);
+    return null;
+  }
+
+  fallback(s: AssetState, t: number, asset: string): Decision | null {
+    if (this.step >= TOTAL - 2) return null;
+    const ranked = [...this.prev.entries()].sort((a, b) => b[1].score - a[1].score);
+    if (ranked.length === 0 || ranked[0][0] !== asset) return null;
+    if (this.step < PR.hard_fallback) {
+      if (!((s.ema12 as number) > (s.ema32 as number) && this.ret(s, 12) > -0.002)) return null;
+    }
+    const dec = this.tryBuy(s, t, 20);
+    if (dec !== null) {
+      s.probe = true;
+      s.mode = 'probe';
+    }
+    return dec;
+  }
+}
+
+interface Candle {
+  asset: string;
+  t: number;
+  o: bigint;
+  c: bigint;
 }
 
 function parseCandle(line: string): Candle | null {
@@ -687,8 +797,14 @@ async function* stdinLines(): AsyncGenerator<string> {
 
 const bot = new Bot();
 for await (const line of stdinLines()) {
-  const candle = parseCandle(line);
-  const dec = candle === null ? HOLD : bot.decide(candle);
-  if (!process.stdout.write(`${JSON.stringify(dec)}\n`))
+  let dec: Decision = HOLD;
+  try {
+    const candle = parseCandle(line);
+    if (candle !== null) dec = bot.decide(candle.asset, candle.t, candle.o, candle.c);
+  } catch {
+    dec = HOLD;
+  }
+  if (!process.stdout.write(`${JSON.stringify(dec)}\n`)) {
     await new Promise<void>((resolve) => process.stdout.once('drain', resolve));
+  }
 }
