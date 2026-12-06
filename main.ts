@@ -1,27 +1,35 @@
-// BTC Ledger v10 — dip-and-rotation bot with drawdown guard.
-// Long-only. Trades ETH, SOL and RAY quoted in BTC on 15-minute candles.
+// BTC Ledger v18 — mid-segment trend-capture iteration on the v17 frame.
+//
+// Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
 // exact integer accounting internally (next-open fills, 0.3% fee,
 // percent-of-holdings sizing, pending buys reserving cash) so its two
-// graded runs make identical decisions. No randomness, no clock, no network.
+// graded runs decide identically. No randomness, no clock, no network.
 //
-// Strategy outline:
+// Frame (v10 dip-and-rotation frame, carried through v17):
 //  - Deep-dip entries: an asset 1.3%+ below its 32/48-bar mean whose fall
-//    has paused, in a non-freefall regime, is bought at a volatility-scaled
+//    has paused, in a non-freefall regime, bought at volatility-scaled
 //    size. Dips exit on a volatility stop locked to entry volatility, on
 //    profit targets, or convert into trend positions when the bounce
 //    becomes a genuine uptrend.
 //  - Trend entries: cross-asset thrust (breadth + common-factor momentum),
 //    efficient grind trends and early trend births, leader-first, sized by
 //    inverse volatility with a loss-streak risk scale.
-//  - Position management: graduated profit-protect trailing stops (wide
-//    for mature trends, tight for young chop spikes), breakeven locks,
-//    shock trims, extension trims into parabolic strength, pullback and
-//    winner adds, leadership rotation, a portfolio drawdown guard that
-//    shaves exposure while drawdown builds, and a cash-recycling
-//    diversify trim that funds a qualified second leg.
+//  - Position management: graduated profit-protect trailing stops, breakeven
+//    locks, shock trims, extension trims into parabolic strength, pullback
+//    and winner adds, leadership rotation, a portfolio drawdown guard, and
+//    a cash-recycling diversify trim that funds a qualified second leg.
 //  - Endgame: late vertical moves are trimmed and bought back on the dip;
 //    no fresh entries in the last steps.
+//
+// v18 deltas vs v17 (each A/B-tested; see PROGRESS.md):
+//  - Basket second legs join broad melt-ups at fuller size (basketFrac
+//    0.46 -> 0.60) under a higher exposure cap (basketCap 0.68 -> 0.85),
+//    so mid-segment common-factor trends are captured with more capital
+//    instead of leaving the second leg underweight.
+//  - A profit-protect trailing-stop breach exits fully instead of
+//    trimming half first: the half-trim only cascaded into a full exit
+//    one or two steps later at a worse price, paying an extra fee leg.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -48,9 +56,14 @@ type Pos = {
   spikeDone: boolean;
   divDone: boolean;
   ddgStep: number;
+  convBits: number; // bitmask of conversion qualification over the last 3 steps
+  troughPx: number; // lowest close since entry (dip trough-break stop)
+  reclaim: boolean; // entered via trough-reclaim re-entry (adds restricted)
+  beStreak: number; // consecutive steps the breakeven-lock condition held
+  trailStreak: number; // consecutive steps price closed below the trail line
 };
 type Pending =
-  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number }
+  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean }
   | { kind: "sell"; qty: bigint; gain: number; frac: number };
 type Ind = {
   r2: number; r4: number; r8: number; r12: number; r24: number; r48: number;
@@ -64,7 +77,7 @@ type Snap = {
   breadth: number; inds: Record<string, Ind>;
 };
 
-// ---- strategy parameters (tuned on the practice window; see STRATEGY.md) ----
+// ---- strategy parameters (v18 deltas marked in PROGRESS.md) ----
 const PAR = {
   thrustAvg4: 0.00507, thrustAvg12: 0.00148, thrustR8: 0.010, thrustScore: 0.85,
   grindR24: 0.016, grindAvg24: 0.006, grindEr: 0.32,
@@ -73,7 +86,7 @@ const PAR = {
   dipPauseR4: -0.004, dipMinDepth: 0.013,
   thrustBase: 78, grindBase: 64, birthBase: 58,
   dipBase1: 52, dipBase2: 82, dipBase3: 100, dipVfFloor: 0.62, volRef: 0.0035815,
-  hardStop: -0.026, dipStopSig: 2.6, dipStopMin: 0.011, dipStopMax: 0.017,
+  hardStop: -0.026, dipStopSig: 2.6, dipStopMin: 0.0135, dipStopMax: 0.022,
   dipTp: 0.024, dipTpSoft: 0.015, softTpR8: 0.01736, softTpHard: 0.02,
   trailSig: 2.6, trailMin: 0.0102, trailMax: 0.032, trailArm: 0.018,
   trailMatureSig: 5.0, trailMatureMin: 0.028,
@@ -87,9 +100,9 @@ const PAR = {
   endgame: 264, noEntry: 270,
   pbAdd: 0.60514, pbDepth: 0.982, winnerAdd: 0.16, winnerScore: 0.9, winnerExp: 0.60,
   buybackFrac: 0.37326,
-  basketFrac: 0.46, basketScore: 0.8, basketR8: 0.012, basketCap: 0.68, tbFrac: 0.46, leg2Frac: 0.32,
+  basketFrac: 0.60, basketScore: 0.8, basketR8: 0.012, basketCap: 0.85, tbFrac: 0.46, leg2Frac: 0.32,
   convertR24: 0.012, conv2R12: 0.010, conv2R24: 0.011, rollAge: 20, rollScore: 1.4, rollFrac: 0.5,
-  coolWin: 10, coolLoss: 5, coolFlat: 2,
+  coolWin: 10, coolLoss: 8, coolFlat: 6,
   divFrac: 0.20861, divScore: 1.1, divR8: 0.018,
 };
 
@@ -105,6 +118,9 @@ const armed: Record<string, { step: number; depth: number }> = {
 const lastExit: Record<string, { step: number; gain: number }> = {
   ETH: { step: -99, gain: 0 }, SOL: { step: -99, gain: 0 }, RAY: { step: -99, gain: 0 },
 };
+const lastEntry: Record<string, number> = { ETH: -99, SOL: -99, RAY: -99 };
+const lastExitPx: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+const lastExitDip: Record<string, boolean> = { ETH: false, SOL: false, RAY: false };
 
 let btc = P;
 let curStep = -1;
@@ -206,7 +222,7 @@ const HOLD: Decision = { action: "hold" };
 // Buy `frac` of total holdings. Trend buys that would strand 5-20% cash
 // (below the 20% minimum trade) top up to leave 3%; dip buys keep their
 // volatility-scaled size unless already near-full.
-function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number): Decision {
+function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false): Decision {
   let reserved = 0n;
   for (const x of ASSETS) {
     const p = pending[x];
@@ -229,7 +245,8 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
     if (pct < 20) return HOLD;
     spend2 = (E * BigInt(pct)) / 100n;
   }
-  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig };
+  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim };
+  if (!pos[a]) lastEntry[a] = stepCount; // fresh entry: start the churn brake
   return { action: "buy", pct };
 }
 
@@ -266,6 +283,7 @@ function applyFill(a: string, open: number, s: number): void {
           trimmed: false, trimStep: -99, trimPx: 0, extArmed: true,
           shockTrimmed: false, pbArmed: true, ytrailTrimmed: false, trailTrimmed: false,
           spikeDone: false, divDone: false, ddgStep: -99,
+          convBits: 0, beStreak: 0, trailStreak: 0, troughPx: open, reclaim: p.reclaim === true,
         };
       } else {
         const newQty = old.qty + q;
@@ -293,6 +311,8 @@ function applyFill(a: string, open: number, s: number): void {
         if (old.fromDip) dipCoolUntil = Math.max(dipCoolUntil, s + 16);
         exitHist.push({ step: s, gain: p.gain });
         lastExit[a] = { step: s, gain: p.gain };
+        lastExitPx[a] = open;
+        lastExitDip[a] = old.fromDip;
         pos[a] = null;
       } else {
         old.trimmed = true;
@@ -306,7 +326,7 @@ function applyFill(a: string, open: number, s: number): void {
 // Manage an open position: stops, profit protection, trims and adds.
 function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E: bigint, eNum: number, dd: number, ps: Pos): Decision {
   const gain = close / ps.entryPx - 1;
-  if (close >= ps.peakPx) { ps.peakPx = close; ps.pbArmed = true; ps.ytrailTrimmed = false; ps.trailTrimmed = false; }
+  if (close >= ps.peakPx) { ps.peakPx = close; ps.pbArmed = true; ps.ytrailTrimmed = false; ps.trailTrimmed = false; ps.trailStreak = 0; }
   if (gain > ps.peakGain) ps.peakGain = gain;
   const age = s - ps.entryStep;
   const endgame = s >= Math.max(PAR.endgame, 252);
@@ -316,29 +336,68 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
     if (sn && sn.avgR12 < 0) { coolUntil = s + 24; return doSell(a, 1.0, E, gain); }
     return doSell(a, 0.5, E, gain);
   }
-  if (dd > PAR.ddTrim && gain < 0) return doSell(a, 0.5, E, gain);
+  if (dd > PAR.ddTrim && gain < 0 && age >= 4) return doSell(a, 0.5, E, gain);
   // Drawdown guard: shave exposure while portfolio drawdown is building.
-  if (dd > PAR.ddGuard && gain > -0.015 && s < 284 && s - ps.ddgStep >= 20) {
+  // Young positions are exempt (the guard must not strangle a fresh entry
+  // before it can work), and a guard trim pauses fresh entries for a
+  // while instead of letting the bot trim and immediately buy back.
+  if (dd > PAR.ddGuard && gain > -0.015 && age >= 8 && s < 284 && s - ps.ddgStep >= 20) {
     ps.ddgStep = s;
+    coolUntil = Math.max(coolUntil, s + 10);
     return doSell(a, 0.3, E, gain);
   }
   if (gain <= PAR.hardStop) return doSell(a, 1.0, E, gain); // hard stop
-  if (me.r2 <= PAR.shock2) return doSell(a, 1.0, E, gain); // shock: full exit
+  // Shock full exit needs trend confirmation too: a two-bar drop that is
+  // only print noise must not liquidate the position.
+  if (me.r2 <= PAR.shock2 && (close < me.emaS || me.r4 <= -0.015)) return doSell(a, 1.0, E, gain);
   if (me.r2 <= PAR.shockTrim && close < me.emaF && !ps.shockTrimmed) {
     ps.shockTrimmed = true;
     return doSell(a, 0.5, E, gain); // shock: trim half once
   }
   if (ps.mode === "dip") {
     // Stop locked to entry volatility and floored by entry depth: a
-    // stabilizing tape must not tighten the stop into the trough.
-    const stop = -Math.min(PAR.dipStopMax, Math.max(PAR.dipStopMin, Math.min(0.014, ps.entryDepth * 0.55), PAR.dipStopSig * ps.entrySig));
-    if (gain <= stop) return doSell(a, 1.0, E, gain);
+    // stabilizing tape must not tighten the stop into the trough. The
+    // trigger reads the two-bar mean close, so one noisy print below the
+    // stop line cannot liquidate the position on its own.
+    const stop = -Math.min(PAR.dipStopMax, Math.max(PAR.dipStopMin, Math.min(0.016, ps.entryDepth * 0.70), PAR.dipStopSig * ps.entrySig));
+    const csx = closes[a];
+    const smooth = csx.length >= 2 ? (csx[csx.length - 1] + csx[csx.length - 2]) / 2 : close;
+    if (close < ps.troughPx) ps.troughPx = close;
+    // Two-phase stop. Young dips use the entry-relative stop above. Once
+    // a dip has survived 20 steps its thesis is "the fall has paused", so
+    // the exit becomes a trough break: a fresh low 0.8% under the
+    // established trough falsifies the pause, while slow drift inside the
+    // trough range does not. A −3.2% absolute backstop still applies.
+    if (age < 20) {
+      if (smooth / ps.entryPx - 1 <= stop) return doSell(a, 1.0, E, gain);
+    } else if (smooth < ps.troughPx * 0.992 || gain <= -0.032) {
+      return doSell(a, 1.0, E, gain);
+    }
     // Convert to a trend position when the bounce becomes a trend birth.
-    // Two paths, so no single threshold is load-bearing.
+    // Three paths, so no single threshold is load-bearing: (1) 24-bar
+    // strength above the slow EMA with the common factor rising, (2) a
+    // 12+24-bar joint qualification with positive gain, (3) trough reclaim
+    // — price back above entry and the fast EMA on broad 12-bar strength.
+    // A strong path-1 qualification converts immediately; otherwise the
+    // qualification must appear in at least 2 of the last 3 steps (one
+    // flickering print neither converts nor resets), and while a
+    // conversion is pending the dip profit-takes are suppressed so it is
+    // not pre-empted by a soft take-profit.
     const conv1 = me.r24 >= PAR.convertR24 && close > me.emaS && me.r8 > 0 && sn !== null && sn.avgR12 > 0;
     const conv2 = me.r12 >= PAR.conv2R12 && me.r24 >= PAR.conv2R24 && me.r8 > 0 && close > me.emaS && sn !== null && sn.avgR12 > 0 && gain > 0.004;
-    if (conv1 || conv2) {
+    const conv3 = gain > 0.006 && close > me.emaF && me.r12 >= 0.008 && sn !== null && sn.avgR12 > 0 && sn.avgR24 > -0.004;
+    // Path 4, trough reclaim: price 1.5% off its post-entry trough, back
+    // above the fast EMA, near breakeven — the recovery is real even when
+    // the 24-bar window still contains the fall and path 1 cannot fire.
+    const conv4 = age >= 12 && close >= ps.troughPx * 1.015 && close > me.emaF && me.r8 > 0 && gain > -0.012 && sn !== null && sn.avgR12 > -0.002 && sn.avgR24 > -0.008;
+    const convStrong = me.r24 >= PAR.convertR24 + 0.004 && close > me.emaS && me.r8 > 0 && sn !== null && sn.avgR12 > 0;
+    ps.convBits = ((ps.convBits << 1) | (conv1 || conv2 || conv3 || conv4 ? 1 : 0)) & 0b111;
+    const convCount = (ps.convBits & 1) + ((ps.convBits >> 1) & 1) + ((ps.convBits >> 2) & 1);
+    if (convStrong || convCount >= 2) {
       ps.mode = "trend";
+    } else if (convCount >= 1 && !(gain >= PAR.dipTpSoft && sn !== null && sn.avgR24 < 0)) {
+      return HOLD; // conversion pending: do not take profit into it (unless
+      // the regime is weak and the dip already holds a soft-TP profit)
     } else {
       if (gain >= PAR.dipTp) return doSell(a, 1.0, E, gain); // dip profit target
       if (gain >= PAR.dipTpSoft && sn && sn.avgR24 < 0 && (me.r8 < PAR.softTpR8 || gain >= PAR.softTpHard)) {
@@ -365,19 +424,27 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       }
     }
     if (!ps.fromDip && age >= 4 && gain <= -0.008 && me.score < 0.5 && sn && sn.avgR24 < 0.01) return doSell(a, 1.0, E, gain); // fast-fail
-    if (ps.peakGain >= PAR.beArm && gain <= PAR.beFloor && me.score < 0.8) return doSell(a, 1.0, E, gain); // breakeven lock
-    // Profit-protect trailing stop: graduated, wide for mature trends.
+    // Breakeven lock: the round-trip condition must persist two steps, so a
+    // noise spike that fakes a peak cannot arm an exit on the next print.
+    ps.beStreak = ps.peakGain >= PAR.beArm && gain <= PAR.beFloor && me.score < 0.8 ? ps.beStreak + 1 : 0;
+    if (ps.beStreak >= 2) return doSell(a, 1.0, E, gain);
+    // Profit-protect trailing stop: graduated, wide for mature trends. A
+    // breach exits fully (v18: the earlier half-trim only cascaded into
+    // the same full exit a step or two later at a worse price); a much
+    // deeper breach or a breach with collapsing momentum exits at once.
     if (ps.peakGain >= PAR.trailArm) {
       const mature = age >= 48 || (sn !== null && sn.avgR24 >= 0.02);
       const trail = mature
         ? Math.min(0.05, Math.max(PAR.trailMatureMin, PAR.trailMatureSig * me.sig))
         : Math.min(PAR.trailMax, Math.max(PAR.trailMin, PAR.trailSig * me.sig));
-      if (close < ps.peakPx * (1 - trail - 0.012) || (close < ps.peakPx * (1 - trail) && me.r12 < -0.015 && me.score < 0.5)) {
+      const belowTrail = close < ps.peakPx * (1 - trail);
+      ps.trailStreak = belowTrail ? ps.trailStreak + 1 : 0;
+      if (close < ps.peakPx * (1 - trail - 0.024) || (belowTrail && ps.trailStreak >= 2) || (belowTrail && me.r12 < -0.015 && me.score < 0.5)) {
         return doSell(a, 1.0, E, gain);
       }
-      if (close < ps.peakPx * (1 - trail) && !ps.trailTrimmed) {
+      if (belowTrail && !ps.trailTrimmed) {
         ps.trailTrimmed = true;
-        return doSell(a, 0.5, E, gain);
+        return doSell(a, 1.0, E, gain);
       }
       if (age < 48 && gain >= 0.018 && me.r8 < 0 && me.score < 1.2 && sn && sn.avgR24 < 0.02) {
         return doSell(a, 1.0, E, gain); // harvest a stalled spike
@@ -420,8 +487,11 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
     }
   }
   // Adds: disciplined buybacks of trims, winner adds, pullback adds.
+  // Reclaim-origin positions may not add until they are seasoned (16+
+  // steps) or clearly working (+3%): a reclaim that is only bouncing
+  // must not pyramid into a failing tape.
   const exp = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
-  if (s < 280 && exp < 0.90) {
+  if (s < 280 && exp < 0.90 && !(ps.reclaim && age < 16 && gain < 0.03)) {
     if (ps.trimmed && s - ps.trimStep >= 3 && close <= ps.trimPx * 0.995 && stretch <= 0.005 && close < ps.peakPx * 0.985
         && me.score >= 1.0 && me.r4 >= 0 && me.r24 > 0.005 && sn && (sn.leader === a || s >= Math.max(PAR.endgame, 252))) {
       ps.trimmed = false;
@@ -463,8 +533,12 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
     let pendExp = 0;
     for (const x of ASSETS) { const pp = pending[x]; if (pp && pp.kind === "buy") pendExp += Number(pp.spend) / eNum; }
     const le = lastExit[a];
+    if (s - lastEntry[a] < 6) return HOLD; // churn brake (see flat branch)
     const basketCool = le.gain > 0.08 ? PAR.coolWin : le.gain < 0 ? PAR.coolLoss : PAR.coolFlat;
-    // Basket second leg: a strong common-factor move may fund a second asset.
+    // Basket second leg: a strong common-factor move may fund a second
+    // asset. v18 sizes the leg fuller (basketFrac 0.60) under a higher
+    // exposure cap (0.85) so broad mid-segment melt-ups are captured
+    // with more capital instead of an underweight second leg.
     if (sn.full && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2 && sn.avgR24 >= 0.015
         && me.score >= PAR.basketScore && me.r8 >= PAR.basketR8 && expTotal + pendExp < PAR.basketCap
         && s - le.step >= basketCool && s < Math.max(PAR.endgame, 252)) {
@@ -507,6 +581,21 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
   // Rotation entry: leadership just rotated away from another asset.
   if (sn.full && sn.leader === a && s - rotFlagStep <= 3 && rotFlagFrom !== a && me.score >= 0.7) {
     return doBuy(a, volSize(PAR.thrustBase, me.sig) * scale, E, "trend", 0);
+  }
+  // Churn brake: no fresh entry into the same asset within 6 steps of the
+  // previous one, whatever the signal — rapid flip-flops only pay fees.
+  if (s - lastEntry[a] < 6) return HOLD;
+  // Trough-reclaim re-entry: a converted-dip position that was exited
+  // (rollover/trail) and then dips back below its exit price into a
+  // paused fall is re-entered at pullback-add size. This restores the
+  // trough add the bot would have made had the position survived, which
+  // is exactly what noisy tapes take away.
+  if (lastExitDip[a] && s - le.step >= 3 && s - le.step <= 16 && le.gain >= 0
+      && lastExitPx[a] > 0 && close <= lastExitPx[a] * 0.985 && me.depth48 >= 0.008
+      && me.r2 > 0 && me.r4 > -0.002 && sn.avgR48 > -0.015 && sn.avgR24 > -0.015 && !softBlock) {
+    // Managed as a dip: the tight entry-relative stop cuts a failed
+    // reclaim quickly, and the conversion paths promote a real one.
+    return doBuy(a, 0.40 * scale, E, "dip", me.depth48, true);
   }
   // Re-entry after a winning exit while the uptrend thrust persists.
   if (sn.full && s < Math.max(PAR.endgame, 252) - 16 && s - le.step > 0 && s - le.step <= 20 && le.gain > 0 && close > me.emaS
