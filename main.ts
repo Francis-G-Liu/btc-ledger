@@ -1,417 +1,462 @@
-// BTC Ledger v8 — concentrated trend rotation bot (ETH/SOL/RAY vs BTC).
-// Protocol: one JSON candle line in on stdin -> one JSON decision line out on stdout.
-// Score = final BTC * (1 - worst drawdown). Fees 0.3%, trades 20..100% of holdings,
-// fills at next candle open. This file is built in steps; step 1 is the I/O shell
-// plus an exact mirror of the ledger (balances, pending fills, equity, drawdown)
-// and the indicator store. Decisions are holds until the strategy lands in step 2.
+// BTC Ledger v9 — concentrated rotation bot with a deep-dip sleeve.
+// Long-only. Trades ETH, SOL and RAY quoted in BTC on 15-minute candles.
+// Score: final BTC x (1 - worst drawdown). Mirrors the ledger's exact
+// integer accounting internally (next-open fills, 0.3% fee, percent-of-
+// holdings sizing, pending buys reserving cash) so decisions are
+// identical across runs. No randomness, no clock, no network.
 import { createInterface } from "node:readline";
 
-const UNIV: string[] = ["ETH", "SOL", "RAY"];
-const STEP_MS = 900000;
+const ASSETS = ["ETH", "SOL", "RAY"];
+const P = 1000000000000n; // pBTC per BTC / qty units per whole asset
 
-interface Candle { asset: string; t: number; o: number; h: number; l: number; c: number; }
-
-interface Pending { asset: string; side: string; spend: number; qty: number; step: number; tier: string; }
-
-// ---- strategy parameters (tuned on the practice window; see STRATEGY.md) ----
-const PAR = {
-  ema_f: 12, ema_s: 58, m1: 12, m2: 100, w1: 0.7403113499330852, w2: 0.7856107286767636, vol_n: 32,
-  don_n: 49, don_bonus: 0.5, warmup: 52,
-  thrust8: 0.012857195441731693, a_ret1: 0.0074443129123788945, a_score: 1.0999390964552946, a_ret2: -0.005184230075576673,
-  a2_ret96: 0.026079434521240882, a2_ret1: 0.02275108968825431, a2_score: 1.359322130299483, a2_w: 0.25688045885991917, a2_promote_profit: 0.021755583139551688, a2_fade_peak: 0.008,
-  p_ret96: 0.030818906654975848, p_dip4: 0.007299452535329782, p_ret1: 0.0, p_score: 0.4351136759776601,
-  b_ret2: 0.047719950260809135, b_ret1: 0.01444576215884537, b_score: 2.1193605819298202, b_slope: 0.003645636907689086, b_ext_max: 0.010349877940699507, b_ret4_max: 0.006859654477642462, b_ret96: 0.037018697355206, b_scale_profit: 0.011460121667578625,
-  d_ret2: -0.032131219609970584, d_ret4: 0.005836076160541236,
-  d_ret8_min: 0.002, d_ret96_min: -0.06, d_slope_min: -0.015, d_loss_cooldown: 24,
-  d_hard_stop: 0.005, d_dd_block: 0.010416370728407032, d_deep96: -0.045, d_deep_w: 0.25, d_shallow96: -0.015, d_shallow_w: 0.55,
-  full_w: 1.0, probe_entry_w: 0.7943719289783024, probe_w: 0.418444946243467, second_w: 0.18534315753819744, max_assets: 5,
-  first_frac: 0.7313811534379708, band: 0.1534223413141942, add_cd: 1, add_pct: 21, add_min_profit: -0.004,
-  trail_k: 2.1750713597673705, trail_max: 0.019191166463865546, trail_protect: 0.016176945580547438, protect_at: 0.03894471922916341,
-  hard_stop: 0.016817755152760565, hard_stop_b: 0.009306804617411795, dead_ret: -0.005631052064660083, fade_ret: -0.0006571656822655534, fade_ret8: -0.003859264558693863,
-  stale_n: 52, stale_profit: 0.003, stale_d: 32,
-  rot_gap: 0.02798296264359492, rot_fade8: 0.0036702216151001314, rot_fade16: 0.0, rot_min_hold: 6,
-  ext_profit: 0.047068191189133295, ext_thresh: 0.03728864291586495, ext_ret4: 0.020054653314873945, ext_frac: 0.98, ext_cd_n: 16, ext_min_held: 12,
-  late_ext_from: 20, late_ext_profit: 0.035, late_ext_thresh: 0.032, late_ext_ret4: 0.008, late_ext_frac: 0.6563428519249191,
-  lateext_cd_n: 8, lateext_add_block: 8,
-  dip_trend: 0.026164293619670577, dip_drop: 0.005026611213284611,
-  brake_dd: 0.026995541108768714, brake_cooldown: 12, cooldown: 4,
-  late_from: 28, trail_late: 0.035666020529282354, no_entry_tail: 16, late_add_from: 28,
+type Pos = {
+  qty: bigint;
+  entryPx: number;
+  entryStep: number;
+  peakPx: number;
+  peakGain: number;
+  mode: "trend" | "dip";
+  fromDip: boolean;
+  entryDepth: number;
+  trimmed: boolean;
+  extArmed: boolean;
+  shockTrimmed: boolean;
+  pbArmed: boolean;
+  ytrailTrimmed: boolean;
+  avgAdded: boolean;
 };
-const NSTEPS = 288;
+type Pending =
+  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number }
+  | { kind: "sell"; qty: bigint; gain: number; frac: number };
+type Ind = {
+  r2: number; r4: number; r8: number; r12: number; r24: number; r48: number;
+  sig: number; score: number; lk: number; er32: number;
+  depth32: number; depth48: number; sma32: number;
+  emaF: number; emaS: number; close: number; n: number;
+};
+type Snap = {
+  full: boolean; leader: string;
+  avgR4: number; avgR8: number; avgR12: number; avgR24: number; avgR48: number;
+  breadth: number; inds: Record<string, Ind>;
+};
 
-// ---- market history, indexed by step (forward-filled across gaps) ----
 const closes: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const opens: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const emaF: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const emaS: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const vols: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-const donhi: Record<string, number[]> = { ETH: [], SOL: [], RAY: [] };
-let t0 = -1;
+const emaF: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+const emaS: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+const latest: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
+const pos: Record<string, Pos | null> = { ETH: null, SOL: null, RAY: null };
+const pending: Record<string, Pending | null> = { ETH: null, SOL: null, RAY: null };
+const armed: Record<string, { step: number; depth: number }> = {
+  ETH: { step: -1, depth: 0 }, SOL: { step: -1, depth: 0 }, RAY: { step: -1, depth: 0 },
+};
+const lastExit: Record<string, { step: number; gain: number; peakPx: number }> = {
+  ETH: { step: -99, gain: 0, peakPx: 0 }, SOL: { step: -99, gain: 0, peakPx: 0 }, RAY: { step: -99, gain: 0, peakPx: 0 },
+};
+
+let btc = P;
 let curStep = -1;
+let stepCount = -1; // steps are counted by distinct t values, first line of a step increments
+let lastT = 0;
+let snap: Snap | null = null;
+let peakE = Number(P);
+let coolUntil = -1;
+let dipCoolUntil = -1;
+let dipStreak = 0;
+let fills = 0;
+let rotFlagStep = -99;
+let rotFlagFrom = "";
+const exitHist: { step: number; gain: number }[] = [];
 
-// ---- ledger mirror (floats in BTC units; the engine itself is exact) ----
-let btc = 1.0;
-const qty: Record<string, number> = { ETH: 0, SOL: 0, RAY: 0 };
-const latest: Record<string, number> = {};
-let pending: Pending[] = [];
-const entryPx: Record<string, number> = {};
-const peakPx: Record<string, number> = {};
-const entryStep: Record<string, number> = {};
-const tierHeld: Record<string, string> = {};
-const lastAdd: Record<string, number> = {};
-const extCd: Record<string, number> = {};
-const cooldown: Record<string, number> = { ETH: -99, SOL: -99, RAY: -99 };
-const dCooldown: Record<string, number> = { ETH: -99, SOL: -99, RAY: -99 };
-let peakEq = 1.0;
-let brakeUntil = -99;
-let lastLateext = -99;
-const prevRank: Record<string, number> = { ETH: 9, SOL: 9, RAY: 9 };
+function ind(a: string): Ind {
+  const cs = closes[a];
+  const n = cs.length;
+  const ret = (k: number) => (n > k ? cs[n - 1] / cs[n - 1 - k] - 1 : 0);
+  let sig = 0.003;
+  const from = Math.max(1, n - 24);
+  if (n - from >= 8) {
+    let m = 0;
+    const rs: number[] = [];
+    for (let i = from; i < n; i++) { const r = Math.log(cs[i] / cs[i - 1]); rs.push(r); m += r; }
+    m /= rs.length;
+    let v = 0;
+    for (const r of rs) v += (r - m) * (r - m);
+    sig = Math.max(0.0012, Math.sqrt(v / rs.length));
+  }
+  const score = 0.5 * ret(4) / (2 * sig) + 0.5 * ret(12) / (sig * Math.sqrt(12));
+  const lk = (0.45 * ret(4) + 0.35 * ret(12) + 0.20 * ret(24)) / Math.sqrt(sig / 0.003);
+  const er = (k: number) => {
+    if (n <= k) return 0;
+    let path = 0;
+    for (let i = n - k; i < n; i++) path += Math.abs(cs[i] - cs[i - 1]);
+    return path > 0 ? Math.abs(cs[n - 1] - cs[n - 1 - k]) / path : 0;
+  };
+  let s32 = 0; const m32 = Math.min(n, 32);
+  for (let i = n - m32; i < n; i++) s32 += cs[i];
+  const sma32 = s32 / m32;
+  let s48 = 0; const m48 = Math.min(n, 48);
+  for (let i = n - m48; i < n; i++) s48 += cs[i];
+  const sma48 = s48 / m48;
+  return {
+    r2: ret(2), r4: ret(4), r8: ret(8), r12: ret(12), r24: ret(24), r48: ret(48),
+    sig, score, lk, er32: er(32),
+    depth32: sma32 / cs[n - 1] - 1, depth48: sma48 / cs[n - 1] - 1, sma32,
+    emaF: emaF[a], emaS: emaS[a], close: cs[n - 1], n,
+  };
+}
 
-function equity(): number {
+function snapshot(): Snap | null {
+  const inds: Record<string, Ind> = {};
+  for (const a of ASSETS) if (closes[a].length >= 25) inds[a] = ind(a);
+  if (Object.keys(inds).length < 3) return null;
+  let leader = ASSETS[0];
+  for (const a of ASSETS) if (inds[a].lk > inds[leader].lk) leader = a;
+  const avg = (f: (i: Ind) => number) => ASSETS.reduce((s, a) => s + f(inds[a]), 0) / 3;
+  return {
+    full: ASSETS.every((a) => closes[a].length >= 49),
+    leader,
+    avgR4: avg((i) => i.r4), avgR8: avg((i) => i.r8), avgR12: avg((i) => i.r12),
+    avgR24: avg((i) => i.r24), avgR48: avg((i) => i.r48),
+    breadth: ASSETS.filter((a) => inds[a].r4 > 0).length,
+    inds,
+  };
+}
+
+function equity(): bigint {
   let e = btc;
-  for (const a of UNIV) {
-    if (qty[a] > 0 && latest[a] !== undefined) e += qty[a] * latest[a];
+  for (const a of ASSETS) {
+    const p = pos[a];
+    if (p && latest[a] > 0) e += (p.qty * BigInt(Math.round(latest[a]))) / P;
   }
   return e;
 }
 
-function applyFillFor(a: string, k: number, op: number): void {
-  const rest: Pending[] = [];
-  for (const pd of pending) {
-    if (pd.asset !== a) { rest.push(pd); continue; }
-    if (k !== pd.step + 1) continue; // no candle at next step -> engine rejects (no_candle)
-    if (pd.side === "buy") {
-      const spend = pd.spend;
-      const q = spend * 0.997 / op;
-      btc -= spend;
-      if (qty[a] <= 1e-12) {
-        entryPx[a] = op; peakPx[a] = op; entryStep[a] = k;
-        tierHeld[a] = pd.tier; lastAdd[a] = k;
+function riskScale(s: number): number {
+  let losses = 0;
+  for (const e of exitHist) if (s - e.step <= 64 && e.gain < 0) losses++;
+  return losses >= 3 ? 0.30 : losses >= 2 ? 0.45 : 1.0;
+}
+
+function volSize(basePct: number, sig: number): number {
+  const f = Math.sqrt(0.0035 / Math.max(sig, 0.0012));
+  return Math.max(0.45, Math.min(0.92, (basePct / 100) * f));
+}
+
+type Decision = { action: "hold" } | { action: "buy" | "sell"; pct: number };
+const HOLD: Decision = { action: "hold" };
+
+function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number): Decision {
+  let reserved = 0n;
+  for (const x of ASSETS) {
+    const p = pending[x];
+    if (p && p.kind === "buy") reserved += p.spend;
+  }
+  const cash = btc - reserved;
+  const eNum = Number(E);
+  let spend = frac * eNum;
+  const cashNum = Number(cash);
+  if (spend > cashNum) spend = cashNum;
+  const leftover = cashNum - spend;
+  if (leftover > 0.05 * eNum && leftover < 0.20 * eNum) spend += leftover - 0.03 * eNum;
+  if (spend <= 0) return HOLD;
+  let pct = Math.max(20, Math.min(100, Math.floor((spend / eNum) * 100)));
+  let spend2 = (E * BigInt(pct)) / 100n;
+  if (spend2 > cash) {
+    pct = Math.floor((cashNum / eNum) * 100);
+    if (pct < 20) return HOLD;
+    spend2 = (E * BigInt(pct)) / 100n;
+  }
+  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth };
+  return { action: "buy", pct };
+}
+
+function doSell(a: string, frac: number, E: bigint, gain: number): Decision {
+  const p = pos[a];
+  if (!p) return HOLD;
+  const pv = (p.qty * BigInt(Math.round(latest[a]))) / P;
+  const pct = frac >= 0.99 ? 100 : Math.max(20, Math.min(100, Math.ceil((frac * Number(pv)) / Number(E) * 100)));
+  const want = (E * BigInt(pct)) / 100n;
+  let q = (want * P) / BigInt(Math.round(latest[a]));
+  if (q > p.qty) q = p.qty;
+  if (q <= 0n) return HOLD;
+  pending[a] = { kind: "sell", qty: q, gain, frac };
+  return { action: "sell", pct };
+}
+
+function applyFill(a: string, open: number, s: number): void {
+  const p = pending[a];
+  if (!p) return;
+  pending[a] = null;
+  const openB = BigInt(Math.round(open));
+  if (p.kind === "buy") {
+    const q = ((p.spend * 9970n) / 10000n * P) / openB;
+    if (q > 0n) {
+      btc -= p.spend;
+      fills++;
+      const old = pos[a];
+      if (!old) {
+        pos[a] = {
+          qty: q, entryPx: open, entryStep: s, peakPx: open, peakGain: 0,
+          mode: p.mode, fromDip: p.mode === "dip", entryDepth: p.entryDepth, trimmed: false, extArmed: true,
+          shockTrimmed: false, pbArmed: true, ytrailTrimmed: false, avgAdded: false,
+        };
       } else {
-        entryPx[a] = (entryPx[a] * qty[a] + op * q) / (qty[a] + q);
-      }
-      qty[a] += q;
-    } else {
-      const q = pd.qty;
-      const proceeds = q * op * 0.997;
-      qty[a] -= q; btc += proceeds;
-      if (qty[a] <= 1e-12) {
-        qty[a] = 0;
-        if (tierHeld[a] === "D" && entryPx[a] !== undefined && op < entryPx[a]) dCooldown[a] = k + PAR.d_loss_cooldown;
-        delete entryPx[a]; delete peakPx[a]; delete entryStep[a]; delete tierHeld[a];
-        cooldown[a] = k;
+        const newQty = old.qty + q;
+        old.entryPx = (old.entryPx * Number(old.qty) + open * Number(q)) / Number(newQty);
+        old.qty = newQty;
       }
     }
-  }
-  pending = rest;
-}
-
-function recordSell(a: string, k: number, pct: number, eq: number): void {
-  const want = eq * pct / 100;
-  let q = want / latest[a];
-  let pendq = 0;
-  for (const x of pending) if (x.side === "sell" && x.asset === a) pendq += x.qty;
-  const avail = qty[a] - pendq;
-  if (q >= avail) q = avail;
-  if (q > 0) pending.push({ asset: a, side: "sell", spend: 0, qty: q, step: k, tier: "" });
-}
-
-function sizePct(spendWant: number, eq: number, free: number): number {
-  if (eq <= 0) return 0;
-  let pct = Math.floor(100 * spendWant / eq);
-  if (pct < 20) return free >= eq * 0.2 ? 20 : 0;
-  pct = Math.min(100, pct);
-  if (eq * pct / 100 > free) {
-    pct = Math.floor(100 * free / eq);
-    if (pct < 20) return 0;
-  }
-  const leftover = free - eq * pct / 100;
-  if (leftover > 0.05 * eq && leftover < 0.20 * eq) {
-    const pct2 = Math.floor(100 * (free - 0.20 * eq) / eq);
-    if (pct2 >= 20) pct = pct2;
-    else {
-      const pct3 = Math.floor(100 * (free - 0.02 * eq) / eq);
-      if (pct3 >= 20) pct = Math.min(100, pct3);
-    }
-  }
-  return pct;
-}
-
-function ret(a: string, k: number, n: number): number {
-  if (k - n < 0) return 0;
-  const c0 = closes[a][k - n];
-  if (!c0) return 0;
-  return closes[a][k] / c0 - 1;
-}
-
-function pushCandle(cd: Candle): number {
-  if (t0 < 0) t0 = cd.t - 0;
-  const k = Math.round((cd.t - t0) / STEP_MS);
-  // forward-fill any skipped steps for every asset so index math stays aligned
-  for (const a of UNIV) {
-    while (closes[a].length <= k) {
-      const i = closes[a].length;
-      const prev = i > 0 ? closes[a][i - 1] : cd.c;
-      closes[a].push(prev); opens[a].push(prev);
-      emaF[a].push(i > 0 ? emaF[a][i - 1] : prev);
-      emaS[a].push(i > 0 ? emaS[a][i - 1] : prev);
-    }
-  }
-  closes[cd.asset][k] = cd.c;
-  opens[cd.asset][k] = cd.o;
-  // EMA update for this asset's real candle
-  const a = cd.asset;
-  const kf = 2 / (PAR.ema_f + 1), ks = 2 / (PAR.ema_s + 1);
-  if (k === 0) { emaF[a][k] = cd.c; emaS[a][k] = cd.c; }
-  else {
-    emaF[a][k] = emaF[a][k - 1] + kf * (cd.c - emaF[a][k - 1]);
-    emaS[a][k] = emaS[a][k - 1] + ks * (cd.c - emaS[a][k - 1]);
-  }
-  curStep = Math.max(curStep, k);
-  return k;
-}
-
-function volAt(a: string, k: number): number {
-  if (k < 1) return 0.003;
-  const lo = Math.max(1, k - PAR.vol_n + 1);
-  let s = 0, n = 0;
-  for (let i = lo; i <= k; i++) {
-    const c0 = closes[a][i - 1], c1 = closes[a][i];
-    if (c0 > 0 && c1 > 0) { s += Math.abs(Math.log(c1 / c0)); n++; }
-  }
-  return Math.max(0.0008, n > 0 ? s / n : 0.003);
-}
-
-function donHiAt(a: string, k: number): number {
-  const dn = PAR.don_n;
-  if (k < dn) return Infinity;
-  let m = -Infinity;
-  for (let i = k - dn; i < k; i++) m = Math.max(m, closes[a][i]);
-  return m;
-}
-
-function scoreAt(a: string, k: number): number {
-  const v = volAt(a, k);
-  let s = PAR.w1 * ret(a, k, PAR.m1) / (v * Math.sqrt(PAR.m1)) + PAR.w2 * ret(a, k, PAR.m2) / (v * Math.sqrt(PAR.m2));
-  if (closes[a][k] > donHiAt(a, k)) s += PAR.don_bonus;
-  return s;
-}
-
-function rankScore(a: string, k: number): number {
-  return ret(a, k, 24) + 0.4 * ret(a, k, 48) + 0.3 * ret(a, k, 8);
-}
-
-function availK(b: string, a: string, k: number): number {
-  return UNIV.indexOf(b) <= UNIV.indexOf(a) ? k : k - 1;
-}
-
-function thrust(a: string, k: number): number {
-  let cnt = 0;
-  for (const b of UNIV) {
-    const kb = availK(b, a, k);
-    if (kb >= 8 && ret(b, kb, 8) > PAR.thrust8) cnt++;
-  }
-  return cnt;
-}
-
-function baseOk(a: string, k: number): boolean {
-  if (k < PAR.warmup) return false;
-  const c = closes[a][k];
-  if (c <= emaS[a][k]) return false;
-  if (emaF[a][k] <= emaS[a][k]) return false;
-  if (emaS[a][k] <= emaS[a][k - 8]) return false;
-  return true;
-}
-
-function tierOf(a: string, k: number): string {
-  if (k < PAR.warmup) return "";
-  const s = scoreAt(a, k);
-  // Tier D: capitulation dip with reversal confirmation
-  let stab = 0;
-  for (const b of UNIV) {
-    const kb = availK(b, a, k);
-    if (kb >= 4 && ret(b, kb, 4) > 0.003) stab++;
-  }
-  let cap = 0;
-  if (k >= 48) {
-    cap = Infinity;
-    for (let kk = Math.max(48, k - 8); kk <= k; kk++) cap = Math.min(cap, ret(a, kk, 48));
-    if (k >= 96) for (let kk = Math.max(96, k - 8); kk <= k; kk++) cap = Math.min(cap, ret(a, kk, 96));
-  }
-  if (cap < PAR.d_ret2 && closes[a][k] < emaS[a][k] * 1.002 && ret(a, k, 4) > PAR.d_ret4 && ret(a, k, 8) > PAR.d_ret8_min && stab >= 2 && ret(a, k, 96) > PAR.d_ret96_min && (k < 24 || emaS[a][k] / emaS[a][k - 24] - 1 > PAR.d_slope_min) && k >= dCooldown[a]) return "D";
-  if (!baseOk(a, k)) return "";
-  if (thrust(a, k) >= 2 && ret(a, k, PAR.m1) > PAR.a_ret1 && s > PAR.a_score && ret(a, k, PAR.m2) > PAR.a_ret2) return "A";
-  if (ret(a, k, 96) > PAR.p_ret96 && ret(a, k, 4) < -PAR.p_dip4 && ret(a, k, PAR.m1) > PAR.p_ret1 && s > PAR.p_score) return "P";
-  if (ret(a, k, 96) > PAR.a2_ret96 && ret(a, k, PAR.m1) > PAR.a2_ret1 && s > PAR.a2_score) return "A2";
-  const ext = closes[a][k] / emaF[a][k] - 1;
-  if ((ret(a, k, PAR.m2) > PAR.b_ret2 || ret(a, k, 96) > PAR.b_ret96) && ret(a, k, PAR.m1) > PAR.b_ret1 && s > PAR.b_score && (emaS[a][k] / emaS[a][k - 8] - 1) > PAR.b_slope && ext < PAR.b_ext_max && ret(a, k, 4) < PAR.b_ret4_max) return "B";
-  return "";
-}
-
-function decide(cd: Candle): string {
-  const k = pushCandle(cd);
-  const a = cd.asset;
-  if (k > 0) applyFillFor(a, k, cd.o);
-  latest[a] = cd.c;
-  const eq = equity();
-  if (eq > peakEq) peakEq = eq;
-  const ddNow = peakEq > 0 ? 1 - eq / peakEq : 0;
-  let pendBuy = 0;
-  for (const x of pending) if (x.side === "buy") pendBuy += x.spend;
-  const freeBtc = btc - pendBuy;
-  const late = k >= NSTEPS - PAR.late_from;
-  const tiers: Record<string, string> = {};
-  const rs: Record<string, number> = {};
-  for (const b of UNIV) {
-    const kb = availK(b, a, k);
-    tiers[b] = kb >= 0 ? tierOf(b, kb) : "";
-    rs[b] = kb >= 0 ? rankScore(b, kb) : -9;
-  }
-  const myTier = tiers[a];
-  const held: string[] = UNIV.filter((b) => qty[b] > 0);
-  if (qty[a] > 0) {
-    return heldDecision(a, k, eq, ddNow, freeBtc, late, tiers, rs, myTier);
-  }
-  // ---- entries: concentrated, best candidate only (D probes may coexist) ----
-  if (k >= NSTEPS - PAR.no_entry_tail) return JSON.stringify({ action: "hold" });
-  if (k > NSTEPS - PAR.late_add_from && !(myTier === "P" || ret(a, k, 4) < 0)) return JSON.stringify({ action: "hold" });
-  if (late && !(myTier === "A" || myTier === "P") ) return JSON.stringify({ action: "hold" });
-  if (late && !(ret(a, k, PAR.m1) > 0.02 && ret(a, k, 4) < 0.005)) return JSON.stringify({ action: "hold" });
-  if (k < brakeUntil) return JSON.stringify({ action: "hold" });
-  let cd_ = PAR.cooldown;
-  if (ret(a, k, 96) > 0.03) cd_ = Math.min(cd_, 1);
-  else if (ret(a, k, 96) > 0.02) cd_ = Math.min(cd_, 2);
-  if (k - cooldown[a] < cd_) return JSON.stringify({ action: "hold" });
-  if (!myTier) return JSON.stringify({ action: "hold" });
-  if (held.length >= PAR.max_assets) return JSON.stringify({ action: "hold" });
-  const aCands = UNIV.filter((b) => (tiers[b] === "A" || tiers[b] === "A2") && qty[b] <= 0);
-  if (aCands.length > 0) {
-    let best = aCands[0];
-    for (const b of aCands) if (rs[b] > rs[best]) best = b;
-    if (a !== best) return JSON.stringify({ action: "hold" });
-    if (myTier !== "A" && myTier !== "A2") return JSON.stringify({ action: "hold" });
-  } else if (myTier !== "D") {
-    const pCands = UNIV.filter((b) => (tiers[b] === "B" || tiers[b] === "D" || tiers[b] === "P") && qty[b] <= 0);
-    if (pCands.length === 0) return JSON.stringify({ action: "hold" });
-    let best = pCands[0];
-    for (const b of pCands) if (rs[b] > rs[best]) best = b;
-    if (a !== best) return JSON.stringify({ action: "hold" });
-  }
-  if (myTier === "D" && ddNow > PAR.d_dd_block) return JSON.stringify({ action: "hold" });
-  let target: number, ff: number;
-  if (myTier === "A") { target = PAR.full_w; ff = PAR.first_frac; }
-  else if (myTier === "A2") { target = PAR.a2_w; ff = PAR.first_frac; }
-  else { target = PAR.probe_entry_w; ff = 1.0; }
-  if (myTier === "D" && ret(a, k, 96) < PAR.d_deep96) target = Math.min(target, PAR.d_deep_w);
-  if (myTier === "D" && ret(a, k, 96) > PAR.d_shallow96) target = Math.min(target, PAR.d_shallow_w);
-  if (held.length >= 1) target = Math.min(target, PAR.second_w);
-  let spend = Math.min(eq * target, freeBtc) * ff;
-  if (spend < eq * 0.2 && freeBtc >= eq * 0.2) spend = eq * 0.2;
-  const pct = sizePct(spend, eq, freeBtc);
-  if (pct < 20) return JSON.stringify({ action: "hold" });
-  pending.push({ asset: a, side: "buy", spend: eq * pct / 100, qty: 0, step: k, tier: myTier });
-  return JSON.stringify({ action: "buy", pct });
-}
-
-function heldDecision(a: string, k: number, eq: number, ddNow: number, freeBtc: number, late: boolean, tiers: Record<string, string>, rs: Record<string, number>, myTier: string): string {
-  const cc = closes[a][k];
-  if (cc > (peakPx[a] ?? cc)) peakPx[a] = cc;
-  const entry = entryPx[a] ?? cc;
-  const peak = peakPx[a] ?? cc;
-  const profit = cc / entry - 1;
-  const heldN = k - (entryStep[a] ?? k);
-  let tg = tierHeld[a] ?? "A";
-  if ((tg === "D" || tg === "P") && ret(a, k, PAR.m1) > 0.015) { tierHeld[a] = "A"; tg = "A"; }
-  if (tg === "B" && profit > PAR.b_scale_profit) { tierHeld[a] = "A"; tg = "A"; }
-  if (tg === "A2" && (thrust(a, k) >= 2 || profit > PAR.a2_promote_profit)) { tierHeld[a] = "A"; tg = "A"; }
-  const hs = tg === "A" ? PAR.hard_stop : (tg === "D" ? PAR.d_hard_stop : PAR.hard_stop_b);
-  const posW = eq > 0 ? qty[a] * latest[a] / eq : 0;
-  let why = "";
-  if (profit > PAR.protect_at) {
-    let tr = Math.max(PAR.trail_protect, Math.min(PAR.trail_max, PAR.trail_k * volAt(a, k)));
-    if (late) tr = Math.max(tr, PAR.trail_late);
-    if (cc <= peak * (1 - tr)) why = "protect";
-  }
-  if (!why && cc <= entry * (1 - hs)) why = "hard";
-  if (!why && !late && tg !== "D" && cc < emaS[a][k] && ret(a, k, PAR.m1) < PAR.dead_ret) why = "trend";
-  if (!why && !late && tg === "A" && cc < emaF[a][k] && ret(a, k, PAR.m1) < PAR.fade_ret && ret(a, k, 8) < PAR.fade_ret8) why = "fade";
-  if (!why && !late && tg === "A2" && peak / entry - 1 > PAR.a2_fade_peak && cc < emaF[a][k] && ret(a, k, 8) < 0) why = "a2fade";
-  if (!why && tg === "D" && heldN >= PAR.stale_d && profit < 0) why = "staleD";
-  if (!why && heldN >= PAR.stale_n && profit < PAR.stale_profit && !myTier) why = "stale";
-  if (!why && ddNow > PAR.brake_dd && heldN >= 8 && profit < 0) why = "brake";
-  if (!why) {
-    for (const b of UNIV) {
-      if (b === a || qty[b] > 0) continue;
-      if ((tiers[b] === "A" || tiers[b] === "A2") && rs[b] > rs[a] + PAR.rot_gap && ret(a, k, 8) < PAR.rot_fade8 && ret(a, k, PAR.m1) < PAR.rot_fade16 && heldN >= PAR.rot_min_hold) { why = "rotate"; break; }
-    }
-  }
-  if (why) {
-    if (why === "brake") brakeUntil = k + PAR.brake_cooldown;
-    recordSell(a, k, 100, eq);
-    return JSON.stringify({ action: "sell", pct: 100 });
-  }
-  // late extension trim vs slow EMA
-  if (tg === "A" && k >= NSTEPS - PAR.late_ext_from && profit > PAR.late_ext_profit && cc / emaS[a][k] - 1 > PAR.late_ext_thresh && ret(a, k, 4) > PAR.late_ext_ret4 && posW > 0.35 && k - (extCd[a] ?? -99) >= PAR.lateext_cd_n) {
-    let pct = Math.round(100 * posW * PAR.late_ext_frac);
-    pct = Math.max(20, Math.min(100, pct));
-    recordSell(a, k, pct, eq);
-    extCd[a] = k;
-    lastLateext = k;
-    return JSON.stringify({ action: "sell", pct });
-  }
-  // extension trim into vertical strength
-  const extNow = cc / emaF[a][k] - 1;
-  if (tg === "A" && profit > PAR.ext_profit && heldN >= PAR.ext_min_held && extNow > PAR.ext_thresh && ret(a, k, 4) > PAR.ext_ret4 && posW > 0.5 && k - (extCd[a] ?? -99) >= PAR.ext_cd_n) {
-    let pct = Math.round(100 * posW * PAR.ext_frac);
-    pct = Math.max(20, Math.min(100, pct));
-    recordSell(a, k, pct, eq);
-    extCd[a] = k;
-    return JSON.stringify({ action: "sell", pct });
-  }
-  // scale toward full size
-  let target: number;
-  if (tg === "A") target = PAR.full_w;
-  else if (tg === "A2") target = PAR.a2_w;
-  else target = profit > 0 ? PAR.probe_w : posW;
-  const lateAddOk = (k <= NSTEPS - PAR.late_add_from || ret(a, k, 4) < -0.008) && k - lastLateext >= PAR.lateext_add_block;
-  if (posW < target - PAR.band && freeBtc >= 0.2 * eq && k - (lastAdd[a] ?? -99) >= PAR.add_cd && profit > PAR.add_min_profit && lateAddOk && k - (extCd[a] ?? -99) >= PAR.ext_cd_n) {
-    let want = eq * (target - posW);
-    for (const b of UNIV) {
-      if (b !== a && qty[b] <= 0 && (tiers[b] === "A" || tiers[b] === "A2" || tiers[b] === "P")) {
-        want = Math.min(want, Math.max(0, freeBtc - 0.20 * eq));
-        break;
+  } else {
+    const old = pos[a];
+    if (!old) return;
+    const q = p.qty < old.qty ? p.qty : old.qty;
+    if (q > 0n) {
+      btc += ((q * openB) / P * 9970n) / 10000n;
+      fills++;
+      old.qty -= q;
+      if (old.qty <= 0n || p.frac >= 0.99) {
+        if (p.gain >= 0) dipStreak = 0;
+        else if (old.mode === "dip") {
+          dipStreak++;
+          if (dipStreak >= 2) { dipCoolUntil = s + 32; dipStreak = 0; }
+        }
+        if (old.mode === "dip") dipCoolUntil = Math.max(dipCoolUntil, s + 16);
+        exitHist.push({ step: s, gain: p.gain });
+        lastExit[a] = { step: s, gain: p.gain, peakPx: old.peakPx };
+        pos[a] = null;
+      } else {
+        old.trimmed = true;
       }
     }
-    const pct = sizePct(want, eq, freeBtc);
-    if (pct >= 20) {
-      pending.push({ asset: a, side: "buy", spend: eq * pct / 100, qty: 0, step: k, tier: "" });
-      lastAdd[a] = k;
-      return JSON.stringify({ action: "buy", pct });
-    }
   }
-  // dip add in strong trend
-  if (tg === "A" && ret(a, k, 96) > PAR.dip_trend && ret(a, k, 4) < -PAR.dip_drop && cc > emaS[a][k] && profit > -0.002 && freeBtc >= 0.2 * eq && posW < PAR.full_w + 0.05) {
-    const pct = sizePct(eq * PAR.add_pct / 100, eq, freeBtc);
-    if (pct >= 20) {
-      pending.push({ asset: a, side: "buy", spend: eq * pct / 100, qty: 0, step: k, tier: "" });
-      lastAdd[a] = k;
-      return JSON.stringify({ action: "buy", pct });
-    }
-  }
-  return JSON.stringify({ action: "hold" });
 }
 
-const rl = createInterface({ input: process.stdin, terminal: false });
+function decide(a: string, t: number, open: number, close: number): Decision {
+  if (t !== lastT) { lastT = t; stepCount++; }
+  const s = stepCount;
+  if (s !== curStep) { curStep = s; snap = snapshot(); }
+  applyFill(a, open, s);
+  closes[a].push(close);
+  latest[a] = close;
+  const aF = 2 / 7, aS = 2 / 25;
+  emaF[a] = closes[a].length === 1 ? close : emaF[a] + aF * (close - emaF[a]);
+  emaS[a] = closes[a].length === 1 ? close : emaS[a] + aS * (close - emaS[a]);
+  const E = equity();
+  const eNum = Number(E);
+  if (eNum > peakE) peakE = eNum;
+  const dd = 1 - eNum / peakE;
+  const me = ind(a);
+  const sn = snap;
+  // Arm deep dips (48-candle mean depth, or 32-candle depth beyond vol).
+  if (me.depth48 >= 0.012 || me.depth32 >= Math.max(0.011, 3.0 * me.sig)) {
+    const d = Math.max(me.depth48, me.depth32);
+    const prev = armed[a];
+    armed[a] = { step: s, depth: s - prev.step <= 5 ? Math.max(prev.depth, d) : d };
+  }
+  const ps = pos[a];
+  if (ps) {
+    const gain = close / ps.entryPx - 1;
+    if (close >= ps.peakPx) { ps.peakPx = close; ps.pbArmed = true; ps.ytrailTrimmed = false; }
+    if (gain > ps.peakGain) ps.peakGain = gain;
+    const age = s - ps.entryStep;
+    const endgame = s >= 262;
+    // Portfolio drawdown breaker.
+    if (dd > 0.045) {
+      peakE = eNum;
+      if (sn && sn.avgR12 < 0) { coolUntil = s + 24; return doSell(a, 1.0, E, gain); }
+      return doSell(a, 0.5, E, gain);
+    }
+    if (gain <= -0.03) return doSell(a, 1.0, E, gain); // hard stop
+    if (me.r2 <= -0.03) return doSell(a, 1.0, E, gain); // shock: full exit
+    if (me.r2 <= -0.02 && close < me.emaF && !ps.shockTrimmed) {
+      ps.shockTrimmed = true;
+      return doSell(a, 0.5, E, gain); // shock: trim half once
+    }
+    if (ps.mode === "dip") {
+      const stop = -Math.min(0.018, Math.max(0.012, 3.0 * me.sig));
+      if (gain <= stop) return doSell(a, 1.0, E, gain);
+      // Convert to a trend position when the bounce becomes a trend birth.
+      if (me.r24 >= 0.012 && close > me.emaS && me.r8 > 0 && sn && sn.avgR12 > 0) {
+        ps.mode = "trend";
+      } else {
+        if (gain >= 0.024) return doSell(a, 1.0, E, gain); // dip profit target
+        if (gain >= 0.015 && sn && sn.avgR24 < 0) return doSell(a, 1.0, E, gain); // take profit
+        if (age >= 40 && gain < 0.005 && me.r24 < 0.005 && me.depth48 < 0.008) return doSell(a, 1.0, E, gain); // stale dip
+        if (sn && sn.avgR48 < -0.03) return doSell(a, 1.0, E, gain); // regime break
+        // Averaging-down add: price fell materially below entry while still
+        // deep versus the 48-bar average and the fall has paused.
+        if (!ps.avgAdded && age <= 48 && me.r2 > 0
+            && ((close < ps.entryPx * 0.988 && me.depth48 >= 0.009)
+                || (me.depth48 >= ps.entryDepth + 0.006 && gain > -0.012))) {
+          ps.avgAdded = true;
+          return doBuy(a, 0.25, E, "dip", ps.entryDepth);
+        }
+        return HOLD;
+      }
+    }
+    // Trend exits: few and wide, so melt-up pullbacks do not churn the position.
+    if (!endgame) {
+      if (ps.fromDip && age >= 20 && gain > 0.005 && me.r12 < 0.016 && me.r8 < 0.02 && me.score < 1.4 && !ps.ytrailTrimmed) {
+        ps.ytrailTrimmed = true;
+        return doSell(a, 0.5, E, gain); // converted-dip rollover trim
+      }
+      if (!ps.fromDip && age >= 4 && gain <= -0.008 && me.score < 0.5 && sn && sn.avgR24 < 0.01) return doSell(a, 1.0, E, gain); // fast-fail
+      if (ps.peakGain >= 0.015 && gain <= 0.002 && me.score < 0.8) return doSell(a, 1.0, E, gain); // breakeven lock
+      if (age < 48 && ps.peakGain >= 0.02 && sn && sn.avgR24 < 0.02) {
+        // Young positions (chop spikes) get a tighter, graduated trail.
+        const ytrail = Math.min(0.03, Math.max(0.018, 3.5 * me.sig));
+        if (close < ps.peakPx * (1 - ytrail - 0.012) || (close < ps.peakPx * (1 - ytrail) && me.r12 < -0.01)) {
+          return doSell(a, 1.0, E, gain);
+        }
+        if (close < ps.peakPx * (1 - ytrail) && !ps.ytrailTrimmed) {
+          ps.ytrailTrimmed = true;
+          return doSell(a, 0.5, E, gain);
+        }
+        if (gain >= 0.018 && me.r8 < 0 && me.score < 1.2) return doSell(a, 1.0, E, gain); // harvest a stalled spike
+      }
+      const trail = Math.min(0.055, Math.max(0.03, 5.0 * me.sig));
+      if (close < ps.peakPx * (1 - trail) && me.r12 < 0.005) return doSell(a, 1.0, E, gain);
+      if (close < me.emaS * 0.99 && me.r24 < -0.015) return doSell(a, 1.0, E, gain); // trend break
+      if (sn && sn.leader !== a) {
+        const li = sn.inds[sn.leader];
+        const leaderExp = pos[sn.leader] ? Number((pos[sn.leader]!.qty * BigInt(Math.round(latest[sn.leader]))) / P) / eNum : 0;
+        // Rotate only to a leader that is strong in absolute terms, not merely less weak.
+        if (age >= 8 && leaderExp < 0.55 && !(s - lastExit[sn.leader].step < 12 && lastExit[sn.leader].gain > 0.08 && li.score < 1.2) && li.lk >= me.lk + 0.005 && li.r8 >= 0.012 && li.r24 >= 0.015 && me.r8 < 0.005) {
+          rotFlagStep = s; rotFlagFrom = a;
+          return doSell(a, 1.0, E, gain); // leadership rotated away
+        }
+      }
+      if (age >= 96 && gain < 0.01) return doSell(a, 1.0, E, gain); // time stop
+    }
+    if (endgame && s >= 270 && gain > 0.02 && me.r4 > 0.017 && !ps.trimmed) return doSell(a, 0.5, E, gain); // endgame spike trim
+    // Extension trim: bank part of a stretched winner; also in the endgame.
+    const stretch = me.emaF > 0 ? close / me.emaF - 1 : 0;
+    if (stretch < 0.01) ps.extArmed = true;
+    const extThr = endgame ? 0.018 : 0.013;
+    if (ps.extArmed && gain > 0.045 && stretch > extThr && !(endgame && ps.trimmed)) {
+      ps.extArmed = false;
+      // Parabolic exhaustion: an extreme gain stretched far above the fast
+      // EMA exits fully; the freed cash rotates into fresher thrust legs.
+      if (gain > 0.085 && stretch > 0.02) return doSell(a, 1.0, E, gain);
+      return doSell(a, 0.5, E, gain);
+    }
+    // Adds: buy back trims on pullbacks, confirm winners, add pullbacks in trends.
+    const exp = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
+    if (s < 280 && exp < 0.90) {
+      if (ps.trimmed && stretch <= 0.005 && close < ps.peakPx * 0.985 && me.score >= 1.0 && me.r4 >= 0 && me.r24 > 0.005 && sn && sn.leader === a) {
+        ps.trimmed = false;
+        return doBuy(a, 0.30, E, "trend", 0);
+      }
+      if (ps.trimmed && s < 262 && me.score >= 1.5 && me.r8 >= 0.02 && sn && sn.leader === a) {
+        ps.trimmed = false;
+        return doBuy(a, 0.35, E, "trend", 0);
+      }
+      if (!ps.trimmed && age >= 2 && gain > 0 && exp < 0.60 && me.score >= 0.9 && sn && sn.avgR4 >= 0.002 && (sn.avgR24 >= 0.02 || gain > 0.015) && !(gain > 0.02 && me.r24 < 0.02)) {
+        return doBuy(a, 0.25, E, "trend", 0);
+      }
+      if (gain > -0.025 && close < ps.peakPx * 0.985 && me.depth48 >= 0.006 && me.r2 > 0 && sn && sn.avgR48 > -0.02 && exp < 0.75) {
+        return doBuy(a, exp < 0.60 ? 0.40 : 0.25, E, "trend", 0);
+      }
+      if (ps.pbArmed && gain > 0.01 && close < ps.peakPx * (1 - 0.018) && close > me.emaS && me.r24 >= 0.01) {
+        ps.pbArmed = false;
+        return doBuy(a, 0.25, E, "trend", 0);
+      }
+    }
+    return HOLD;
+  }
+  // ---- Entries (flat in this asset; single-coin concentration overall) ----
+  if (pending[a]) return HOLD;
+  if (s >= 274) {
+    if (fills === 0 && !ASSETS.some((x) => pending[x]) && s <= 285) return doBuy(a, 0.20, E, "trend", 0);
+    return HOLD;
+  }
+  if (s < coolUntil || !sn) return HOLD;
+  const softBlock = dd > 0.03;
+  if (fills === 0 && s >= 248 && sn.leader === a && me.emaF > me.emaS) return doBuy(a, 0.20, E, "trend", 0);
+  const heldAny = ASSETS.some((x) => pos[x] || (pending[x] && pending[x]!.kind === "buy"));
+  if (heldAny) {
+    let expTotal = 0;
+    for (const x of ASSETS) if (pos[x]) expTotal += Number((pos[x]!.qty * BigInt(Math.round(latest[x]))) / P) / eNum;
+    // Trim-funded second leg: after an extension trim, freed cash may fund a
+    // second asset whose own thrust is strong, while total exposure stays capped.
+    let pendExp = 0;
+    for (const x of ASSETS) { const pp = pending[x]; if (pp && pp.kind === "buy") pendExp += Number(pp.spend) / eNum; }
+    const basketCool = lastExit[a].gain > 0.08 ? 12 : lastExit[a].gain < 0 ? 6 : 3;
+    if (sn.full && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2 && sn.avgR24 >= 0.015 && me.score >= 0.8 && me.r8 >= 0.012 && expTotal + pendExp < 0.65 && s - lastExit[a].step >= basketCool && s < 262) {
+      return doBuy(a, 0.38 * riskScale(s), E, "trend", 0);
+    }
+    const anyTrimmed = ASSETS.some((x) => pos[x] && pos[x]!.trimmed);
+    if (anyTrimmed && sn.full && me.score >= 1.2 && me.r8 >= 0.025 && s < 274 && expTotal < 0.60) {
+      return doBuy(a, 0.35 * riskScale(s), E, "trend", 0);
+    }
+    // Dip second position: while a dip position is held, a second asset's
+    // deep dip may be bought at reduced size if total exposure stays capped.
+    const anyDip = ASSETS.some((x) => pos[x] && pos[x]!.mode === "dip");
+    const arm2 = armed[a];
+    if (anyDip && sn.full && expTotal < 0.70 && arm2.step >= 0 && s - arm2.step <= 5 && arm2.depth >= 0.018
+        && s >= dipCoolUntil) {
+      const cs2 = closes[a];
+      const paused2 = me.r2 > 0 && cs2.length >= 2 && cs2[cs2.length - 1] > cs2[cs2.length - 2];
+      if (paused2 && sn.breadth <= 1 && me.score > -1.5 && me.sig <= 0.007 && sn.avgR48 > -0.02 && sn.avgR12 > -0.018 && sn.avgR24 > -0.01 && me.r24 > -0.032) {
+        return doBuy(a, 0.35 * riskScale(s), E, "dip", arm2.depth);
+      }
+    }
+    return HOLD;
+  }
+  const es = lastExit[a].step, eg = lastExit[a].gain;
+  if (s - es < (eg > 0.08 ? 12 : eg < 0 ? 6 : 3)) return HOLD;
+  const scale = riskScale(s);
+  // Rotation entry: leadership just rotated away from another asset.
+  if (sn.full && sn.leader === a && s - rotFlagStep <= 3 && rotFlagFrom !== a && me.score >= 0.7) {
+    return doBuy(a, volSize(75, me.sig) * scale, E, "trend", 0);
+  }
+  // Re-entry after a winning exit while the uptrend thrust persists.
+  if (sn.full && s - es > 0 && s - es <= 20 && eg > 0 && close > me.emaS && sn.avgR24 >= 0.012 && me.r24 >= 0.01
+      && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2) {
+    return doBuy(a, volSize(70, me.sig) * scale, E, "trend", 0);
+  }
+  // Thrust basket entry: with cash available (e.g. after a parabolic exit),
+  // any asset with its own strong thrust may enter, not only the leader.
+  const thrustNow = sn.full && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2;
+  if (thrustNow && sn.avgR24 >= 0.015 && me.score >= 0.8 && me.r8 >= 0.012) {
+    if (!(softBlock && me.score < 1.5)) return doBuy(a, 0.46 * scale, E, "trend", 0);
+  }
+  // Thrust entry: common-factor move, leader only.
+  const thrust = sn.full && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2;
+  if (sn.leader === a && thrust && me.r8 >= 0.01 && me.score >= 0.9) {
+    if (!(softBlock && me.score < 1.5)) return doBuy(a, volSize(70, me.sig) * scale, E, "trend", 0);
+  }
+  // Grind entry: steady leader trend without a thrust bar.
+  if (sn.full && sn.leader === a && me.r24 >= 0.018 && sn.avgR24 >= 0.008 && me.er32 >= 0.35
+      && me.emaF > me.emaS && !softBlock) {
+    return doBuy(a, volSize(60, me.sig) * scale, E, "trend", 0);
+  }
+  // Deep-dip entry: armed depth, fall paused, no freefall regime. Requires
+  // full-history indicators so the regime gates are meaningful.
+  const arm = armed[a];
+  if (arm.step >= 0 && s - arm.step <= 5 && s >= dipCoolUntil) {
+    const cs = closes[a];
+    const paused = me.r2 > 0 && cs.length >= 2 && cs[cs.length - 1] > cs[cs.length - 2];
+    if (paused && sn.breadth <= 1 && me.score > -1.5 && me.sig <= 0.007 && sn.avgR48 > -0.02 && sn.avgR12 > -0.018 && sn.avgR24 > -0.01 && me.r24 > -0.032 && (sn.full || (arm.depth >= 0.014 && sn.avgR12 <= -0.005))) {
+      if (!(softBlock && arm.depth < 0.015)) {
+        const base = arm.depth >= 0.03 ? 40 : arm.depth >= 0.022 && sn.avgR48 > -0.006 ? 95 : arm.depth >= 0.014 && me.sig <= 0.0035 ? 95 : arm.depth >= 0.014 ? 75 : 52;
+        return doBuy(a, (base / 100) * scale, E, "dip", arm.depth);
+      }
+    }
+  }
+  return HOLD;
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", (line: string) => {
-  const s = line.trim();
-  if (!s) return;
-  let cd: Candle;
+  let d: Decision = HOLD;
   try {
-    const j = JSON.parse(s);
-    cd = { asset: j.asset, t: j.t, o: Number(j.open) / 1e12, h: Number(j.high) / 1e12, l: Number(j.low) / 1e12, c: Number(j.close) / 1e12 };
+    const x = JSON.parse(line);
+    const a = String(x.asset);
+    if (ASSETS.includes(a)) {
+      d = decide(a, Number(x.t), Number(x.open), Number(x.close));
+    }
   } catch {
-    process.stdout.write(JSON.stringify({ action: "hold" }) + "\n");
-    return;
+    d = HOLD;
   }
-  process.stdout.write(decide(cd) + "\n");
+  process.stdout.write(JSON.stringify(d) + "\n");
 });
