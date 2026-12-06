@@ -1,12 +1,12 @@
-# BTC Ledger v18
+# BTC Ledger v19
 
-![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)
+[![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)](https://make.fun/?ref=weyfgvzj)
 
 A long-only trading bot for the make.fun **BTC Ledger** competition: it
 trades ETH, SOL and RAY against BTC on 15-minute candles, starting from
 1 BTC of paper money, and is scored on final BTC × (1 − worst drawdown).
 
-v18 iterates on the v17 dip-and-rotation frame: deep-dip mean-reversion
+v19 iterates on the v18 dip-and-rotation frame: deep-dip mean-reversion
 entries with volatility-locked stops and dip-to-trend conversion,
 cross-asset thrust/grind/birth trend entries, graduated profit-protect
 trailing stops, leadership rotation, basket second legs and a portfolio
