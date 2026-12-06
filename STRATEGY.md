@@ -1,161 +1,123 @@
-# Strategy — BTC Ledger v7
+# Strategy — BTC Ledger v8
 
-## The problem in one paragraph
+## Objective and market facts
 
-The bot starts with 1 BTC, trades ETH, SOL and RAY quoted in BTC over 288
-15-minute steps, pays 0.3% per trade, and every trade is at least 20% of
-total holdings. The score is final BTC × (1 − worst drawdown), so a trade
-only pays if its expected gain clears the fee, the 20% granularity, and the
-drawdown it can add. The bot is long-only (the ledger has no shorts) and is
-built around selectivity first, capture second. It mirrors the ledger's exact
-integer accounting internally — next-open fills, the 0.3% fee,
-percent-of-holdings sizing, pending buys reserving cash — so its equity
-estimate tracks the official one and its decisions are identical across runs.
+Score = final BTC × (1 − worst drawdown), floored once. Three facts drive
+the design:
 
-## Signals
+1. **Drawdown is marked on every step's close equity.** An exit after a dip
+   cannot un-mark the dip, so drawdown control has to come from *exposure
+   before the dip* (trims into extension, position caps), not from faster
+   stops after it.
+2. **Trades are coarse and costly.** Every trade is 20–100% of total holdings
+   and costs 0.3%. Frequent small rebalancing bleeds fees and strands
+   sub-20% cash that cannot trade at all. The bot therefore trades rarely
+   (11 trades on the practice window) and manages cash granularity explicitly.
+3. **The three assets move as one factor with idiosyncratic legs.** On the
+   practice window, lagged cross-correlations offered no usable lead-lag, and
+   inter-asset gaps averaged ~0.01%. The money is in capturing the strongest
+   asset's leg at full size, banking it at extension, and rotating — not in
+   cross-asset arbitrage or diversified weights (v7's target weights diluted
+   each leg; concentration with strict entry gates scored +0.037 more).
 
-All signals are computed from closes. Per asset, each step:
+## Indicators
 
-- **Momentum score**: `0.55 · r12/(σ√12) + 0.45 · r4/(2σ)`, where r12/r4 are
-  3-hour/1-hour returns and σ is the 24-candle volatility of log returns
-  (floored). Dividing by volatility puts the three assets on one scale.
-- **Cross-section** (previous step's snapshot, so every asset in a step is
-  judged on the same information): average r4, average r12, breadth (how many
-  assets have r4 > 0), average r32, average efficiency ratio.
-- **Efficiency ratio** (ER): |net move| / path length over 16 or 32 candles —
-  near 1 for a clean trend, near 0 for chop.
-- **Dip depth**: 48-candle mean (32 early on) over the current close, minus 1.
+Per asset, from BTC-quoted closes: fast/slow EMAs (12/58), returns over
+12/48/96 candles, a volatility-normalized momentum score
+(`0.74·r12/(σ√12) + 0.79·r100/(σ√100)`, σ = mean absolute log return over 32
+candles, plus a Donchian-breakout bonus), and a rank score
+(`r24 + 0.4·r48 + 0.3·r100`) used to pick the single best candidate.
 
-## Entries
+## Entry tiers
 
-### Ignition sleeve (trend births)
+- **A — thrust.** At least two assets with 2-hour returns above +1.29%, own
+  3-hour return above +0.74%, score above 1.10, 25-hour return above −0.52%,
+  price above a rising slow EMA. Enters toward 100% in stages (73% first).
+- **A2 — confirmed trend.** 24-hour return above +2.92%, 3-hour return above
+  +2.28%, score above 1.36. Enters near 26%, promotes to full size on thrust
+  or a +2.18% position gain.
+- **D — capitulation.** 48- or 96-candle drawdown below −3.21% within the
+  last 9 steps, price still at/below the slow EMA, 1-hour bounce above
+  +0.58%, 2-hour return above −0.2%, and at least two assets stabilizing
+  (1-hour return above +0.3%). Buys a large probe (up to ~79%) immediately;
+  promotes to a full trend position once the 3-hour return exceeds +1.5%.
+  Capitulation entries in different assets may coexist.
+- **P — pullback re-entry.** 24-hour return above +3.05% with a 1-hour dip
+  below −0.73% and score above 0.44.
+- **B — grind probe.** Strong 12.5-hour or 24-hour trend, score above 2.12,
+  slow-EMA slope positive, not yet extended (price <1.03% above fast EMA,
+  1-hour return <0.69%). Small probe, promotes on a +1.15% gain.
 
-- **Strong ignition**: average r4 ≥ +1.0%, average r12 ≥ +0.4%, breadth ≥ 2.
-  Assets with score ≥ 0.8 and an efficiency gate (average ER ≥ 0.28 or own
-  ER ≥ 0.35) enter staged at up to 30% toward their target weight.
-- **Weak ignition** (average r4 ≥ +0.8%, average r12 ≥ +0.3%, breadth ≥ 2)
-  and **own thrust** (own r4 ≥ +1.5% with market support) open 20% probes.
-  Probes upgrade to full ignition positions when strong ignition fires.
-- **Reclaim**: within 10 steps of an exit, a close back above the exit peak
-  with score > 1.6 under strong ignition re-enters at 30%.
-- **Target weights**: `max(score − 0.1, 0)^0.75 · √(0.0032/σ)`, leader ×2.2,
-  normalized to 99% exposure under ignition (75% otherwise), capped at 65%
-  per asset with the excess redistributed. Adds move the position toward its
-  target (at most 40% per add, at least 25% when far below target with a
-  strong score) under confirmation gates: young positions need market thrust
-  and score; older ones need score, a non-negative 1-hour return and a small
-  profit; converted dips must first prove a +1.2% gain. A cash reserve keeps
-  20% of holdings free while another asset is far below its target, and
-  stranded sub-20% cash is deployed into the current buy.
-- **Trend sleeve**: a persistent high-score trend (score ≥ 2.0 with momentum,
-  efficiency and EMA conditions for 2 steps) or a steady grind (96-candle
-  return > +1.2%, 32-candle ER > 0.4, r4 > +0.3%, EMA12 > EMA32) enters at up
-  to 25% and adds toward target while the grind persists.
+Entries are best-candidate-only (by rank score), capped near 20% while
+another position is open, blocked during drawdown-brake cooldowns and after
+a short post-exit cooldown (shortened when the asset's 24-hour trend is
+strong, so a sold winner can be re-bought on its next leg). In the last
+~7 hours, entries additionally need a 3-hour return above +2% with a
+pullback — no chasing the final print.
 
-### Dip sleeve (range mean reversion)
+## Position management
 
-- **Regime**: 32/48/96-candle returns bounded (|own| < 4%, |average| < 2.5%),
-  portfolio exposure below 65% and total dip exposure below the 80% joint
-  budget, market average r12 above −1.6% (no dip-buying in freefall), own
-  volatility at most 0.6%.
-- **Arming**: depth at least max(1.0%, 2.2σ) arms the dip for 3 steps; the
-  armed (peak) depth is remembered, so entry can fire on the bounce candle
-  that collapses the current depth.
-- **Entry**: while armed, the fall must pause (2-candle return not deeply
-  negative with an uptick, or a deep dip with a mild 2-candle return), the
-  score must be above −1.6 (and above −0.3 for shallow current depth, so
-  stale bounces are skipped), size is 55/50/45/40% by armed depth under the
-  joint 80% dip budget, and a portfolio drawdown above 0.5% blocks entry
-  unless the dip is deep (armed depth ≥ 1.8%).
-- **Averaging-down add**: a dip position that deepens at least 0.6% beyond
-  its armed depth within 16 steps (without stopping out) buys one more 20%
-  tranche at the better price, while total exposure stays under 75% and the
-  market average r12 is above −1.6%.
+- **Scale-up.** Positions add toward their tier target (100% for A, 26% for
+  A2, 42% for profitable probes) when the gap exceeds a 15% band, the
+  position is not down more than 0.4%, and — critically — a clean 20% cash
+  tranche is reserved whenever another asset has a live A/A2/P signal.
+- **Dip adds.** A full-size position in a strong 24-hour trend that dips
+  >0.5% in an hour above its slow EMA buys one more tranche.
+- **Profit-protect trail.** Above +3.89% gain, exit if price falls 1.62%
+  (volatility-scaled, capped at 1.92%) from its peak; the trail widens late
+  in the window so end-of-window noise does not shake out winners.
+- **Extension trim.** Above +4.71% gain, held ≥12 steps, price >3.73% above
+  the fast EMA and still rising >2.01% per hour: sell ~98% of the position
+  into strength. This is the single most valuable rule on the practice
+  window — it banked the first melt-up leg within a step of its top and
+  funded the second leg.
+- **Late extension trim.** In the last 20 steps, a position up >3.5% and
+  >3.2% above its slow EMA trims ~65% (repeatable after 8 steps, with adds
+  blocked for 8 steps after a trim so the freed cash is not immediately
+  re-risked into the same dip). Because drawdown is marked on closes,
+  trimming before a final-window reversal is the only way to keep the dip
+  out of the equity curve; the trimmed tranche is typically re-bought into
+  the dip it dodged.
 
-## Exits
+## Exits and risk shell
 
-Shared shell (all non-dip positions), in order: hard drawdown breaker (below),
-a volatility-scaled hard stop (2.5% floor, up to 3.5%; 1.2% for probes),
-shock exits (30-minute return below −3.2% exits fully; 15-minute below −1.8%
-or 30-minute below −2.6% halves, a second shock exits), a derisk follow-up
-(two steps after a halving, weak momentum exits the rest; a recovery
-re-arms), a volatility-scaled trailing stop (3.5σ clamped to 1.7–2.6%, plus a
-deeper full-exit band; tightened to 1.5% once a position's peak gain passes
-+7%, so a large winner that rolls over locks in half early instead of riding
-the full band down), a breakeven lock (peak gain above +2% given back to
-+0.3% with a weak score exits), fast-fail (age ≥ 4, losing, score < 0.8,
-r12 < +1.2%), stall (age ≥ 14, gain < +0.6%, score < 0.8), a graduated
-rollover profit-take (gain > +1.2%, r4 < 0, score < 0.65, r12 < +1.6% and a
-price gate, two steps running, halves then exits), trend decay (score < 0
-twice with r12 < 0), a 48-step time stop, and rotation out of a fading
-holding when a flat asset scores above 1.8. Pullback adds buy a 1.5% dip
-inside a winning trend.
+Hard stop −1.68% (full-size tiers) / −0.93% (probes) / −0.5%
+(capitulation entries, whose thesis dies fastest); trend exit below the
+slow EMA with a negative 3-hour return; fade exit below the fast EMA with
+both 2- and 3-hour returns negative; an A2 fade exit that banks a trend
+probe once its peak gain passes +0.8% and momentum rolls over, instead of
+riding it back to breakeven; stale exits for positions that go
+nowhere (52 steps, or 32 for capitulation entries still underwater); a
+drawdown brake that flattens losing positions and blocks entries for 12
+steps when equity drawdown exceeds 2.70%; rotation out of a fading holding
+into a clearly stronger candidate. Losing exits are suppressed late in the
+window (the close-sale is near and stops there mostly realize noise), while
+profit-protect and extension rules stay active.
 
-Dip exits: a volatility-scaled stop (max(1.3%, 3σ), capped 1.6%), conversion
-to a trend position on thrust (score > 1.5 with r4 > +1.2% and breadth, or
-score > 1.2 with r4 > +0.8%, positive average r12, breadth ≥ 2 and gain
-below +1.0% — an already-profitable dip is harvested instead), profit at
-+2.6% or a mean touch above +1.4%, a time exit when the bounce is spent
-(deferred while momentum is turning up), and a regime-break exit when the
-market average r12 falls below −1.6%.
+## Sizing and the 20% floor
 
-## Risk shell
-
-- **Soft breaker**: drawdown beyond 2.2% blocks entries and adds; strong
-  ignition with score ≥ 1.2 may override, and winning adds (gain > +1.5%,
-  score > 1.2) may proceed.
-- **Hard breaker**: drawdown beyond 3.0% flattens everything, cools down 32
-  steps, resets the drawdown peak, and re-enters at 60% size for 64 steps.
-- **Losing-streak breaker**: two consecutive losing non-dip exits cool entries
-  for 24 steps (strong ignition overrides).
-- **Volatility targeting**: when average 24-candle volatility exceeds 0.32%,
-  entry sizes scale by 0.32%/volatility.
-- **Cooldowns**: 3 steps after an exit (6 after a losing one; 3/8 for dips).
-- **End of window**: no new entries from step 274; from step 262 positions
-  hold to the close-sale (only the hard stop, shock-full and hard breaker
-  exit), with adds allowed on strong scores before step 280. One exception:
-  in the last 20 steps (from step 268) a winning position (gain > +5%)
-  stretched more than 1.2% above its 12-candle EMA sells half into strength,
-  once per position — with no time left to recover a late drawdown, banking
-  half of an extended winner costs little final BTC and caps the drawdown
-  term. After any position has trimmed, late adds stop portfolio-wide, so
-  the freed cash is not re-levered into another asset.
-- **Fallback**: if nothing has filled by step 250, the relatively strongest
-  asset gets a 20% probe (EMA and momentum conditions until step 272, then
-  unconditional), guaranteeing the at-least-one-trade prize bar.
+Trade percent is computed from desired spend with the ledger's exact
+semantics (percent of total holdings at decision time, fill at next open).
+If leftover cash would land in the stranded 5–20% band, the trade is resized
+to leave either a clean 20% tranche for the next entry or almost nothing —
+stranded cash earns nothing and cannot trade.
 
 ## Validation
 
-Parameters sit on broad plateaus, chosen against a scenario suite rather than
-the practice window alone (local simulator mirroring the kit's ledger;
-grade-local confirms the same numbers):
+- Practice window (kit `grade-local`, process driver): score 1.1409, final
+  1.1566 BTC, worst drawdown 1.36%, 14 trades, 0 rejected decisions; two
+  executions byte-identical (kit L1 regrade).
+- Sign-flipped mirror window (prices inverted, so the melt-up becomes a
+  crash): score 0.9568, final 0.9782 BTC, worst drawdown 2.18% — in a
+  mirrored crash the bot loses about 2%, it does not blow up. Capitulation
+  entries are regime-gated (blocked in deep freefall, sized down when the
+  washout is shallow or the book is already in drawdown, and cooled down
+  for 24 steps after a losing capitulation exit).
+- Parameter perturbations (all float thresholds jittered ±10%
+  simultaneously, 60 trials): worst score 1.0245, median 1.0907, worst
+  drawdown 3.62% — degradation is smooth, no cliff.
+- v7 comparison on the same window: 1.0950 / 1.1130 / 1.62% / 18 trades.
 
-- Practice window: score 1.0950, final 1.1130 BTC, worst drawdown 1.62%,
-  18 trades. Two executions give byte-identical decision logs.
-- Sign-flipped mirror (every return negated): score 1.0079, final 1.0174,
-  drawdown 0.92% — the bot mostly stands aside in a downtrend and harvests
-  mirror dips.
-- Standalone halves: 1.0046 / 1.0173. Standalone thirds: 0.9965 / 0.9817 /
-  1.0313 (the middle third starts cold at the day-2 spike).
-- 150 block-bootstrapped variants (24-step joint blocks): median score
-  0.9781, 90th-percentile drawdown 4.58%.
-- Synthetic regimes (60 paths each): flat chop median 0.9410, downtrend
-  0.9463, uptrend 0.9714, crash-and-recover 0.9864, high-volatility chop
-  0.9328. Synthetic returns are iid noise, which denies the dip sleeve the
-  short-horizon mean reversion real pool prices show, so these medians are
-  pessimistic for it; they mainly bound the drawdown tail.
-- Noise and alignment checks on the practice window: adding 5bp / 15bp
-  Gaussian noise to every close (40 seeds each) gives median scores 1.0807 /
-  1.0501 — the score degrades gracefully rather than depending on exact
-  prints. Starting the window 4/8/16 steps late scores 1.0818 / 1.0840 /
-  1.0330. Permuting the asset labels scores 1.0950–1.0951 (the bot is
-  label-invariant up to tie-breaks).
-- Parameter sensitivity: ±20% moves of the fifteen headline parameters keep
-  the practice score in [1.0809, 1.0957] and the mirror at or above 0.9972,
-  with practice drawdown at or below 1.96% throughout — plateaus, not
-  cliffs. The per-asset cap sits mid-plateau (0.60/0.65/0.70 score
-  1.0947/1.0950/1.0950 at identical drawdown).
-
-The known weakness is a steady, low-thrust grind: ignition bars need thrust,
-so a slow melt-up is captured late and partially by the trend sleeve. That is
-the deliberate price of not chasing single-asset spikes in chop.
+The final window is unseen future data. Nothing here assumes a melt-up: in a
+flat or falling window the tiers mostly stay silent, stops cap each probe's
+loss near 1–2%, and the brake keeps worst drawdown near its trigger.

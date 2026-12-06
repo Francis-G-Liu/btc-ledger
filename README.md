@@ -1,4 +1,4 @@
-# BTC Ledger — cross-sectional momentum bot with a dip sleeve
+# BTC Ledger — concentrated trend rotation with tiered entries and profit protection
 
 [![make.fun · u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 [![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Francis-G-Liu/btc-ledger/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
@@ -13,50 +13,52 @@ is scored on final BTC × (1 − worst drawdown).
 
 `main.ts` reads one JSON candle line per asset per step on stdin and answers
 exactly one JSON decision line (`hold`, or `buy`/`sell` with a whole-number
-percent of total holdings between 20 and 100). It is long-only and built
-around selectivity first, capture second. Three sleeves share one risk shell:
+percent of total holdings between 20 and 100). It is long-only. Version 8
+replaces v7's diversified target weights with **sequential concentration**:
+one asset at a time carries most of the book through its strongest leg, then
+the proceeds rotate into the next leg. Diversified weights diluted every leg
+by the assets that were not moving; concentration captures each leg at full
+size, and the entry tiers below are what keep concentration from being
+whipsawed in chop.
 
-- **Ignition sleeve**: when the cross-asset average 1-hour momentum clears
-  +1.0% and the 3-hour average clears +0.4% with breadth (a common-factor
-  move, not a single-asset spike), assets enter staged toward cross-sectional
-  target weights. Targets come from a volatility-normalized momentum score
-  (3-hour and 1-hour returns over 24-candle volatility), soft-thresholded at
-  0.1, powered, concentrated on the leader (×2.2) and capped at 65% per asset.
-  Weaker thrust (+0.8%/+0.3%) and single-asset thrust open only 20% probes.
-  Adds of up to 40% follow the targets under confirmation gates, with a cash
-  reserve so one asset's adds cannot starve another's entry, and stranded
-  sub-20% cash is deployed into the current buy instead of sitting idle.
-- **Dip sleeve**: in a range regime, an asset that falls about 1% below its
-  48-candle mean arms a dip entry; entry waits for the fall to pause, sizes by
-  armed depth (55/50/45/40%) under a joint 80% dip budget and a 65% exposure
-  cap, and is blocked in freefall, in high volatility, while momentum is below
-  −1.6, and while the portfolio is in drawdown unless the dip is deep. A dip
-  that deepens 0.6% past its armed depth buys one averaging-down tranche. Dips
-  take profit at +2.6% or on a mean touch above +1.4%, stop out at a
-  volatility-scaled stop (1.3% floor), time out when the bounce is spent, and
-  convert into trend positions when the bounce thrusts with breadth — a dip
-  that turns into a trend birth is held, not sold.
-- **Trend sleeve**: a steady grind (96-candle return above +1.2% with a high
-  32-candle efficiency ratio) enters without a thrust bar, and persistent
-  high-score trends enter on a persistence count.
-- **Risk shell**: a volatility-scaled trailing stop (3.5σ clamped to
-  1.7–2.6%) with graduated derisking (tightened to 1.5% once a position's peak
-  gain passes +7%, so large winners lock in early on a rollover), shock exits
-  on 15/30-minute drops, a breakeven lock, fast-fail and stall exits, a
-  rollover profit-take, trend-decay and time stops, rotation out of a fading
-  holding, a soft drawdown breaker (entries and adds block beyond 2.2%
-  drawdown; strong ignition may override), a hard breaker (flatten beyond
-  3.0%, cool down, re-enter smaller), a losing-streak breaker, volatility-
-  target entry scaling (0.32% reference), and an end-of-window hold that keeps
-  winners to the close-sale — except that in the last 20 steps a winner
-  stretched over its 12-candle EMA sells half into strength once, after which
-  late adds stop. A late fallback probe guarantees at least one filled trade
-  (the prize-eligibility bar).
+- **Tiered entries.** Every asset is classified each step. Tier A (market
+  thrust: at least two of the three assets up strongly over 2 hours, plus a
+  volatility-normalized momentum score) enters toward full size in stages.
+  Tier A2 (a confirmed 24-hour trend without full thrust) enters at about a
+  quarter size and is promoted to full size when thrust arrives or the
+  position is up ~2%. Tier D is a capitulation entry: a 48/96-candle drawdown
+  deeper than −3.2% that has started reversing (1-hour bounce with at least
+  two assets stabilizing) buys a large probe immediately — in this market the
+  strongest legs start from washed-out lows, and waiting for trend
+  confirmation gives up the first half of the move. Tier P re-enters pullbacks
+  inside established uptrends, and Tier B probes steady grinds that are not
+  yet extended. Only the best-ranked candidate enters at a time (capitulation
+  probes in different assets may coexist), secondary entries are capped near
+  20% while a primary position is open, and adds always reserve 20% cash when
+  another asset has a live entry signal, so one leg's scale-up cannot starve
+  the next leg's entry.
+- **Profit protection.** Once a position is up ~3.9%, a volatility-scaled
+  trailing stop (floored at 1.6%) follows its peak. Vertical extension (price
+  ~3.7% above the fast EMA after a +4.7% gain, still rising) sells nearly the
+  whole position into strength — the shakeout that follows extension is where
+  concentrated books give back their gains, and selling into the extension
+  both banks the leg and funds the next one. A second, late-window extension
+  trim (price ~3.2% above the slow EMA in the last day) cuts exposure before
+  end-of-window reversals, since drawdown is marked on every close and an
+  exit after the dip cannot un-mark it.
+- **Exits and risk shell.** A hard stop (~1.7% for full-size tiers, tighter
+  for probes), trend-break and momentum-fade exits, stale-position timeouts, a
+  drawdown brake that flattens losers and cools down entries when equity
+  drawdown passes ~2.7%, and rotation out of a fading holding into a
+  stronger candidate. Late in the window, new entries need a strong trend
+  plus a pullback, and winners are held to the close-sale. Sizing respects
+  the 20% minimum trade: stranded sub-20% cash is either reserved as a clean
+  20% tranche for the next entry or deployed into the current buy.
 
-The bot mirrors the ledger's exact integer accounting (next-open fills, fee,
-percent sizing, pending-order cash reservation) internally, uses no
-randomness, no clock and no network, and produces identical decisions on
-identical input. Full rationale in [STRATEGY.md](STRATEGY.md).
+The bot mirrors the ledger's accounting (next-open fills, 0.3% fee, percent
+sizing, pending-order cash reservation) internally, uses no randomness, no
+clock and no network, and produces identical decisions on identical input.
+Full rationale in [STRATEGY.md](STRATEGY.md).
 
 ## Practice-window results
 
@@ -64,22 +66,20 @@ Graded locally with the competition kit (`grade-local`, process driver; the
 server grades in its pinned Node 22 image) on the practice window
 2026-12-01 → 2026-12-04:
 
-- Score: **1,094,976,913,468 pBTC** (1.0950 BTC-equivalent)
-- Final BTC: 1,113,033,686,826 pBTC (+11.30%)
-- Worst drawdown: 1.62%
-- Trades: 18 (ETH 2, SOL 5, RAY 11), 0 rejected decisions
+- Score: **1,140,878,261,724 pBTC** (1.1409 BTC-equivalent)
+- Final BTC: 1,156,640,243,160 pBTC (+15.66%)
+- Worst drawdown: 1.36%
+- Trades: 14 (ETH 2, SOL 6, RAY 6), 0 rejected decisions
 - Two executions reproduced byte for byte (kit L1 regrade)
 
-Reference points on the same window: holding BTC scores exactly
-1,000,000,000,000 pBTC but is prize-ineligible (no trades). The practice
-window was two choppy days and one smooth alt-versus-BTC melt-up day (about
-+10%); the bot harvested range dips during the chop, converted the melt-up's
-dip entries into trend positions, and held the rest to the close. The final
-window is future data and may have no melt-up at all, so these numbers
-flatter any long-biased strategy. Parameters were chosen for robustness
-across a scenario suite, not to maximize this window: on a sign-flipped
-(downtrend) mirror of the practice data the bot scores 1.0079 with a 0.92%
-drawdown. See STRATEGY.md for the full validation summary.
+That is +0.0459 score over v7 (1.0950, final 1.1130, drawdown 1.62%, 18
+trades) with four fewer trades and a shallower drawdown. The practice window was two choppy days and
+one broad alt-versus-BTC melt-up day (about +10%); v8's capitulation entries
+caught the melt-up's first leg near its lows, the extension trim banked it
+near the top, and the proceeds rotated into the second leg. The final window
+is future data and may have no melt-up at all; the tier gates, stops and
+brake are there for that case. See STRATEGY.md for robustness checks
+(sign-flipped mirror window and parameter perturbations).
 
 ## Run / grade locally
 
@@ -103,7 +103,7 @@ Requires Node 22.18+ (runs the TypeScript entrypoint as-is). No dependencies.
 
 ## Files
 
-- `main.ts` — the bot (single file, no imports)
+- `main.ts` — the bot (single file, no imports beyond `node:readline`)
 - `STRATEGY.md` — how the bot decides
 - `LICENSE` — MIT
 - `.makefun/owner.json` — make.fun wallet claim file
