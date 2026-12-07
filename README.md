@@ -1,4 +1,4 @@
-# BTC Ledger v28
+# BTC Ledger v29
 
 [![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)](https://make.fun/?ref=weyfgvzj)
 
@@ -17,7 +17,11 @@ v28 hardens the parabolic exit (confirmed exhaustion, diversify trim
 standing down in the parabolic zone), requires current 12-bar
 participation for grind entries, stops topping dip buys up to
 near-full, deepens the shock-trim trigger, and steepens volatility
-sizing above reference volatility.
+sizing above reference volatility. v29 enlarges the pullback-depth
+adds (55%/35%, exposure cap 85%), lightens the rollover bank to 40%,
+requires the 12-bar fall to have paused before a dip entry, keeps
+strength buybacks of trims at least 1% below the peak, and sizes the
+mid-tier dip and trim-funded second leg a touch larger.
 It mirrors the ledger's exact integer accounting
 internally (next-open fills, 0.3% fee, percent-of-holdings sizing,
 pending buys reserving cash), so its two graded runs make identical

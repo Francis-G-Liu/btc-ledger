@@ -1,5 +1,5 @@
-// BTC Ledger v28 — v26 frame plus parabolic-exit discipline and
-// noise-hardened entry/risk gates.
+// BTC Ledger v29 — v28 frame with stronger pullback adds, a lighter
+// rollover bank, and a 12-bar pause requirement on dip entries.
 //
 // Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
@@ -25,29 +25,32 @@
 //    no fresh entries in the last steps; from step 285 a winner up more
 //    than 1.5% is banked in full.
 //
-// v28 changes six rules on top of v26, each aimed at a measured leak on
-// perturbed tapes rather than at the practice window (see PROGRESS.md):
-//  - Parabolic exits wait for confirmed exhaustion (stretch above 2.3%
-//    or 4-bar return above 3.8%, gain above 8.0%) instead of firing on
-//    the first vertical bar, and the diversify trim stands down inside
-//    the parabolic zone so it cannot pre-empt the full exit one step
-//    early at a lower price.
-//  - Grind entries require current 12-bar participation (r12 >= 0), not
-//    only a trailing 24-bar gain: a stalled grind is a late entry into
-//    chop, and on perturbed tapes those entries fast-failed at a loss.
-//  - Dip buys no longer top up to leave 3% cash: the near-full top-up
-//    amplified exactly the dip entries whose volatility sizing had
-//    already discounted them. Trend buys keep the top-up.
-//  - The shock trim needs a 2.5% two-bar drop (was 2.0%): a 2.1% dip
-//    inside a melt-up is noise, and trimming half into it sold the
-//    recovery.
-//  - Trend sizing shrinks faster when volatility is above reference
-//    (exponent 0.75 downside, 0.5 upside): volatility clusters, so
-//    high-vol entries carry the drawdown tail.
-//  - The young-trend trailing stop is a touch tighter (2.4 sigma).
-// Practice 1.1700 (v26: 1.1692) with mirror identical, perturbation
-// worst 1.1081 (v26: 1.1014) and bootstrap median above v26; the
-// held-out perturbation seeds 11-20 also improve. See PROGRESS.md.
+// v29 changes six rules on top of v28 (see PROGRESS.md for the
+// variant ledger; every change was required to hold the practice,
+// mirror, perturbation and held-out gates on its own or in
+// combination):
+//  - Pullback-depth adds are larger (55%/35% of holdings by exposure
+//    tier, was 40%/25%) and may run to 85% exposure (was 75%): the
+//    add buys a confirmed pullback inside an intact uptrend, and the
+//    old cap stranded the second add the recovery then rewarded.
+//  - The rollover bank is lighter (40%, was 50%): banking half on
+//    merely fading momentum sold too much of converted dips that
+//    went on to their parabolic exit; the full exit on a negative
+//    4-bar return is unchanged.
+//  - Dip entries also require the 12-bar return above -2%: a pause
+//    on the 2-bar horizon while the 12-bar fall is still steep is a
+//    falling knife, and perturbed tapes entered those a step early
+//    into the deepest part of the bleed.
+//  - The strength buyback of a trim requires price at least 1% below
+//    its peak: buying back at the highs on lagging basket momentum
+//    only churned against the rollover exit.
+//  - Mid-tier dip size is 85% (was 82%) and the trim-funded second
+//    leg is 40% (was 32%): both sit on flat plateaus of the local
+//    battery and lift the perturbed-tape mean.
+// Practice 1.1741 (v28: 1.1700), final BTC 1.1930 (1.1890), worst
+// drawdown 1.59%, mirror identical at 0.9988, perturbation worst
+// 1.1130 (1.1081) with held-out seeds 11-20 and 21-30 also above
+// v28. See PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -107,7 +110,7 @@ const PAR = {
   dipSigMax: 0.0075, dipReg48: -0.020, dipReg12: -0.018, dipReg24: -0.01028, dipR24Min: -0.026,
   dipPauseR4: -0.005, dipMinDepth: 0.011,
   thrustBase: 78, grindBase: 64, birthBase: 58,
-  dipBase1: 52, dipBase2: 82, dipBase3: 100, dipVfFloor: 0.62, volRef: 0.0035815,
+  dipBase1: 52, dipBase2: 85, dipBase3: 100, dipVfFloor: 0.62, volRef: 0.0035815,
   hardStop: -0.026, dipStopSig: 2.6, dipStopMin: 0.0135, dipStopMax: 0.022,
   dipTp: 0.024, dipTpSoft: 0.015, softTpR8: 0.01736, softTpHard: 0.02,
   trailSig: 2.4, trailMin: 0.0102, trailMax: 0.032, trailArm: 0.018,
@@ -122,8 +125,8 @@ const PAR = {
   endgame: 264, noEntry: 270,
   pbAdd: 0.60514, pbDepth: 0.982, winnerAdd: 0.16, winnerScore: 0.9, winnerExp: 0.60,
   buybackFrac: 0.37326,
-  basketFrac: 0.60, basketScore: 0.8, basketR8: 0.012, basketCap: 0.85, tbFrac: 0.46, leg2Frac: 0.32,
-  convertR24: 0.012, conv2R12: 0.010, conv2R24: 0.011, rollAge: 20, rollScore: 1.4, rollFrac: 0.5,
+  basketFrac: 0.60, basketScore: 0.8, basketR8: 0.012, basketCap: 0.85, tbFrac: 0.46, leg2Frac: 0.40,
+  convertR24: 0.012, conv2R12: 0.010, conv2R24: 0.011, rollAge: 20, rollScore: 1.4, rollFrac: 0.4,
   coolWin: 10, coolLoss: 8, coolFlat: 6,
   divFrac: 0.20861, divScore: 1.1, divR8: 0.018,
 };
@@ -468,7 +471,7 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   if (!endgame) {
     if (ps.fromDip && age >= PAR.rollAge && gain > 0.005 && me.r12 < 0.016 && me.r8 < 0.02 && me.score < PAR.rollScore && !ps.ytrailTrimmed) {
       ps.ytrailTrimmed = true;
-      // Momentum merely fading: bank half. Momentum already negative on
+      // Momentum merely fading: bank part. Momentum already negative on
       // the 4-bar window: the rollover is confirmed, so exit fully now
       // instead of paying a second fee leg into the trailing stop.
       return doSell(a, me.r4 < 0 ? 1.0 : PAR.rollFrac, E, gain);
@@ -573,7 +576,9 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       ps.trimmed = false;
       return doBuy(a, PAR.buybackFrac, E, "trend", 0);
     }
-    if (ps.trimmed && s - ps.trimStep >= 6 && s < Math.max(PAR.endgame, 252) && me.score >= 1.5 && me.r8 >= 0.02 && sn && sn.leader === a) {
+    // Strength buyback of a trim, but only off the highs: buying back
+    // within 1% of the peak churns against the rollover exit.
+    if (ps.trimmed && s - ps.trimStep >= 6 && s < Math.max(PAR.endgame, 252) && me.score >= 1.5 && me.r8 >= 0.02 && close <= ps.peakPx * 0.99 && sn && sn.leader === a) {
       ps.trimmed = false;
       return doBuy(a, 0.35, E, "trend", 0);
     }
@@ -590,8 +595,8 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
         && (sn.avgR24 >= 0.02 || gain > 0.015) && !(gain > 0.02 && me.r24 < 0.02)) {
       return doBuy(a, PAR.winnerAdd, E, "trend", 0);
     }
-    if (gain > -0.025 && close < ps.peakPx * 0.985 && me.depth48 >= 0.006 && me.r2 > 0 && sn && sn.avgR48 > -0.02 && exp < 0.75) {
-      return doBuy(a, exp < 0.60 ? 0.40 : 0.25, E, "trend", 0);
+    if (gain > -0.025 && close < ps.peakPx * 0.985 && me.depth48 >= 0.006 && me.r2 > 0 && sn && sn.avgR48 > -0.02 && exp < 0.85) {
+      return doBuy(a, exp < 0.60 ? 0.55 : 0.35, E, "trend", 0);
     }
     if (ps.pbArmed && gain > 0.01 && close < ps.peakPx * Math.min(PAR.pbDepth, 0.99) && close > me.emaS && me.r24 >= 0.01) {
       ps.pbArmed = false;
@@ -735,7 +740,9 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
     // The score floor is -1.5, not -1.0: a decelerating fall at a depth
     // extreme (score around -1.3, pause confirmed) is the entry the
     // depth arm exists for; -1.0 only pays a higher fill one step later.
-    if (paused && myZ >= bestOtherZ && close <= me.emaS * 1.002 && sn.breadth <= 1 && me.score > -1.5 && me.sig <= PAR.dipSigMax
+    // The 12-bar return must also have paused (above -2%): a 2-bar
+    // uptick inside a still-steep 12-bar fall is a falling knife.
+    if (paused && myZ >= bestOtherZ && me.r12 > -0.02 && close <= me.emaS * 1.002 && sn.breadth <= 1 && me.score > -1.5 && me.sig <= PAR.dipSigMax
         && sn.avgR48 > PAR.dipReg48 && sn.avgR12 > PAR.dipReg12 && sn.avgR24 > PAR.dipReg24 && me.r24 > PAR.dipR24Min
         && (sn.full || (arm.depth >= 0.014 && sn.avgR12 <= -0.005))) {
       if (!(softBlock && arm.depth < 0.015)) {
