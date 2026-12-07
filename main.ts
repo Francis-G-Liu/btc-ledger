@@ -1,4 +1,5 @@
-// BTC Ledger v26 — v22 frame plus momentum-turned dip staging.
+// BTC Ledger v28 — v26 frame plus parabolic-exit discipline and
+// noise-hardened entry/risk gates.
 //
 // Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
@@ -6,12 +7,13 @@
 // percent-of-holdings sizing, pending buys reserving cash) so its two
 // graded runs decide identically. No randomness, no clock, no network.
 //
-// Frame (carried from v10 through v18):
+// Frame (carried from v10 through v26):
 //  - Deep-dip entries: an asset 1.3%+ below its 32/48-bar mean whose fall
 //    has paused, in a non-freefall regime, bought at volatility-scaled
 //    size. Dips exit on a volatility stop locked to entry volatility, on
 //    profit targets, or convert into trend positions when the bounce
-//    becomes a genuine uptrend.
+//    becomes a genuine uptrend. Momentum-turned dip entries (score above
+//    -0.2) are staged: 55% now, the remainder on strength confirmation.
 //  - Trend entries: cross-asset thrust (breadth + common-factor momentum),
 //    efficient grind trends and early trend births, leader-first, sized by
 //    inverse volatility with a loss-streak risk scale.
@@ -20,30 +22,32 @@
 //    and winner adds, leadership rotation, a portfolio drawdown guard, and
 //    a cash-recycling diversify trim that funds a qualified second leg.
 //  - Endgame: late vertical moves are trimmed and bought back on the dip;
-//    no fresh entries in the last steps.
+//    no fresh entries in the last steps; from step 285 a winner up more
+//    than 1.5% is banked in full.
 //
-// v22 keeps the v19 frame byte-identical except one endgame rule: from
-// step 285 a position up more than 1.5% is sold in full once, instead of
-// riding into the forced closing sale. With two steps left there is no
-// time to recover a closing reversal, and the score punishes exactly
-// that drawdown deepening; the closing sale pays the same 0.3% fee, so
-// banking the winner costs nothing in fees. The change measured better
-// on practice without weakening mirror, perturbation or bootstrap
-// gates. See PROGRESS.md for the variant ledger.
-//
-// v26 changes one entry rule on top of v22: a deep-dip entry whose
-// momentum score has already turned positive is staged — 55% of the
-// intended size now, the remainder only once price closes back above
-// the entry fill price (or the base has held 12 steps). Such entries
-// buy a relief bounce inside the dip rather than the capitulation
-// itself, and they are the ones that roll over into a second leg down;
-// staging keeps only the first tranche exposed to that excursion while
-// preserving the full intended size for the bounce that proves itself.
-// The top-up completes the original thesis without re-anchoring it:
-// exit logic keeps reading the first tranche's fill price. Entries
-// with the score still deeply negative buy the fall itself and keep
-// full size. Practice 1.1692 (v22: 1.1661) with mirror, perturbation,
-// segment and bootstrap gates all at or above v22; see PROGRESS.md.
+// v28 changes six rules on top of v26, each aimed at a measured leak on
+// perturbed tapes rather than at the practice window (see PROGRESS.md):
+//  - Parabolic exits wait for confirmed exhaustion (stretch above 2.3%
+//    or 4-bar return above 3.8%, gain above 8.0%) instead of firing on
+//    the first vertical bar, and the diversify trim stands down inside
+//    the parabolic zone so it cannot pre-empt the full exit one step
+//    early at a lower price.
+//  - Grind entries require current 12-bar participation (r12 >= 0), not
+//    only a trailing 24-bar gain: a stalled grind is a late entry into
+//    chop, and on perturbed tapes those entries fast-failed at a loss.
+//  - Dip buys no longer top up to leave 3% cash: the near-full top-up
+//    amplified exactly the dip entries whose volatility sizing had
+//    already discounted them. Trend buys keep the top-up.
+//  - The shock trim needs a 2.5% two-bar drop (was 2.0%): a 2.1% dip
+//    inside a melt-up is noise, and trimming half into it sold the
+//    recovery.
+//  - Trend sizing shrinks faster when volatility is above reference
+//    (exponent 0.75 downside, 0.5 upside): volatility clusters, so
+//    high-vol entries carry the drawdown tail.
+//  - The young-trend trailing stop is a touch tighter (2.4 sigma).
+// Practice 1.1700 (v26: 1.1692) with mirror identical, perturbation
+// worst 1.1081 (v26: 1.1014) and bootstrap median above v26; the
+// held-out perturbation seeds 11-20 also improve. See PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -106,11 +110,11 @@ const PAR = {
   dipBase1: 52, dipBase2: 82, dipBase3: 100, dipVfFloor: 0.62, volRef: 0.0035815,
   hardStop: -0.026, dipStopSig: 2.6, dipStopMin: 0.0135, dipStopMax: 0.022,
   dipTp: 0.024, dipTpSoft: 0.015, softTpR8: 0.01736, softTpHard: 0.02,
-  trailSig: 2.6, trailMin: 0.0102, trailMax: 0.032, trailArm: 0.018,
+  trailSig: 2.4, trailMin: 0.0102, trailMax: 0.032, trailArm: 0.018,
   trailMatureSig: 5.0, trailMatureMin: 0.028,
   beArm: 0.015, beFloor: 0.002,
-  shock2: -0.03, shockTrim: -0.02,
-  extGain: 0.045, extStretch: 0.013, extThrEnd: 0.022, paraGain: 0.085, paraStretch: 0.02,
+  shock2: -0.03, shockTrim: -0.025,
+  extGain: 0.045, extStretch: 0.013, extThrEnd: 0.022, paraGain: 0.080, paraStretch: 0.02,
   spikeStep: 268, spikeGain: 0.01906, spikeR4: 0.011, spikeFrac: 0.90,
   ddTrim: 0.035, ddExit: 0.05, ddGuard: 0.03,
   armD48: 0.0085, armD32: 0.009, armSig: 2.6, armKeep: 0.008,
@@ -230,7 +234,11 @@ function riskScale(s: number): number {
 }
 
 function volSize(basePct: number, sig: number): number {
-  const f = Math.sqrt(PAR.volRef / Math.max(sig, 0.0012));
+  // Downside-steeper vol scaling: above reference vol, size shrinks with
+  // exponent 0.75 (volatility clusters, so high-vol entries carry the
+  // drawdown tail); below it, the gentler square-root rule applies.
+  const sg = Math.max(sig, 0.0012);
+  const f = sg > PAR.volRef ? Math.pow(PAR.volRef / sg, 0.75) : Math.sqrt(PAR.volRef / sg);
   return Math.max(0.45, Math.min(0.88, (basePct / 100) * f));
 }
 
@@ -239,7 +247,7 @@ const HOLD: Decision = { action: "hold" };
 
 // Buy `frac` of total holdings. Trend buys that would strand 5-20% cash
 // (below the 20% minimum trade) top up to leave 3%; dip buys keep their
-// volatility-scaled size unless already near-full.
+// volatility-scaled size (v28: dip buys never top up; see doBuy).
 function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0): Decision {
   let reserved = 0n;
   for (const x of ASSETS) {
@@ -252,7 +260,11 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
   const cashNum = Number(cash);
   if (spend > cashNum) spend = cashNum;
   const leftover = cashNum - spend;
-  if ((mode === "trend" || frac >= 0.85) && leftover > 0.05 * eNum && leftover < 0.20 * eNum) {
+  // Trend buys that would strand 5-20% cash top up to leave 3%. Dip buys
+  // keep their volatility-scaled size even when near-full: topping a dip
+  // up to 97% undoes the volatility discount on exactly the entries
+  // whose size was cut for risk.
+  if (mode === "trend" && leftover > 0.05 * eNum && leftover < 0.20 * eNum) {
     spend += leftover - 0.03 * eNum;
   }
   if (spend <= 0) return HOLD;
@@ -462,7 +474,10 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       return doSell(a, me.r4 < 0 ? 1.0 : PAR.rollFrac, E, gain);
     }
     // Diversify trim: a qualified flat asset asked for cash (divReq).
-    if (!ps.divDone && age >= 16 && gain > 0.06 && sn && sn.avgR24 >= 0.02) {
+    // Inside the parabolic zone the trim stands down: the full parabolic
+    // exit is about to free all the cash anyway, and trimming a fifth
+    // one step early only sells that slice at a lower price.
+    if (!ps.divDone && age >= 16 && gain > 0.06 && sn && sn.avgR24 >= 0.02 && !(gain > PAR.paraGain && ((me.emaF > 0 ? close / me.emaF - 1 : 0) > 0.018 || me.r4 > 0.022))) {
       const expA = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
       if (expA > 0.60 && divReq && divReq.asset !== a && s - divReq.step <= 2) {
         ps.divDone = true;
@@ -535,7 +550,10 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   if (stretch < 0.01) ps.extArmed = true;
   const extThr = endgame ? PAR.extThrEnd : PAR.extStretch;
   if (ps.extArmed && gain > PAR.extGain && stretch > extThr && !(endgame && ps.trimmed)) {
-    if (gain > PAR.paraGain && (stretch > PAR.paraStretch || me.r4 > 0.025) && s < 272) {
+    // Parabolic exhaustion waits for confirmed stretch (above 2.3% or a
+    // 3.8% 4-bar thrust): the first vertical bar of a melt-up is
+    // continuation more often than exhaustion.
+    if (gain > PAR.paraGain && (stretch > 0.023 || me.r4 > 0.038) && s < 272) {
       ps.extArmed = false;
       return doSell(a, 1.0, E, gain);
     }
@@ -686,9 +704,12 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
       && me.score >= PAR.birthScore && !softBlock) {
     return doBuy(a, volSize(PAR.birthBase, me.sig) * scale, E, "trend", 0);
   }
-  // Grind entry: steady leader trend without a thrust bar.
+  // Grind entry: steady leader trend without a thrust bar. The 12-bar
+  // return must still be non-negative: a 24-bar gain with a flat or
+  // falling last 12 bars is a stalled trend, and entering it buys the
+  // chop that follows.
   if (sn.full && sn.leader === a && me.r24 >= PAR.grindR24 && sn.avgR24 >= PAR.grindAvg24
-      && me.er32 >= PAR.grindEr && me.emaF > me.emaS && !softBlock) {
+      && me.er32 >= PAR.grindEr && me.emaF > me.emaS && me.r12 >= 0 && !softBlock) {
     return doBuy(a, volSize(PAR.grindBase, me.sig) * scale, E, "trend", 0);
   }
   // Deep-dip entry: armed depth, fall paused, price still at/below its slow
