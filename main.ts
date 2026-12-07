@@ -1,4 +1,4 @@
-// BTC Ledger v19 — robustness-first iteration on the v18 dip-and-rotation frame.
+// BTC Ledger v22 — v19 frame plus a final-steps profit lock-in.
 //
 // Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
@@ -22,10 +22,14 @@
 //  - Endgame: late vertical moves are trimmed and bought back on the dip;
 //    no fresh entries in the last steps.
 //
-// v19 keeps every v18 mechanism that survived A/B testing and changes only
-// what measured better on the practice window without weakening the
-// robustness gates (return-inverted mirror, perturbation worst case,
-// drawdown cap). See PROGRESS.md for the per-change ledger.
+// v22 keeps the v19 frame byte-identical except one endgame rule: from
+// step 285 a position up more than 1.5% is sold in full once, instead of
+// riding into the forced closing sale. With two steps left there is no
+// time to recover a closing reversal, and the score punishes exactly
+// that drawdown deepening; the closing sale pays the same 0.3% fee, so
+// banking the winner costs nothing in fees. The change measured better
+// on practice without weakening mirror, perturbation or bootstrap
+// gates. See PROGRESS.md for the variant ledger.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -50,6 +54,7 @@ type Pos = {
   ytrailTrimmed: boolean;
   trailTrimmed: boolean;
   spikeDone: boolean;
+  lockDone: boolean; // final-steps profit lock-in fired
   divDone: boolean;
   ddgStep: number;
   convBits: number; // bitmask of conversion qualification over the last 3 steps
@@ -278,7 +283,7 @@ function applyFill(a: string, open: number, s: number): void {
           mode: p.mode, fromDip: p.mode === "dip", entryDepth: p.entryDepth, entrySig: p.sig,
           trimmed: false, trimStep: -99, trimPx: 0, extArmed: true,
           shockTrimmed: false, pbArmed: true, ytrailTrimmed: false, trailTrimmed: false,
-          spikeDone: false, divDone: false, ddgStep: -99,
+          spikeDone: false, divDone: false, ddgStep: -99, lockDone: false,
           convBits: 0, beStreak: 0, trailStreak: 0, troughPx: open, reclaim: p.reclaim === true,
         };
       } else {
@@ -464,6 +469,14 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       }
     }
     if (age >= 96 && gain < 0.01) return doSell(a, 1.0, E, gain); // time stop
+  }
+  // Final-steps profit lock-in: with two steps left a winner up more
+  // than 1.5% is banked in full once; a closing reversal then cannot
+  // deepen the scored drawdown, and the forced closing sale would pay
+  // the same fee anyway.
+  if (s >= 285 && gain > 0.015 && !ps.lockDone) {
+    ps.lockDone = true;
+    return doSell(a, 1.0, E, gain);
   }
   // Endgame spike trim: bank part of a vertical late move once, buy back the dip.
   if (s >= Math.min(Math.max(PAR.spikeStep, 264), 272) && gain > PAR.spikeGain && me.r4 > PAR.spikeR4 && !ps.trimmed && !ps.spikeDone) {
