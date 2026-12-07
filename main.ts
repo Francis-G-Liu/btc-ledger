@@ -1,4 +1,4 @@
-// BTC Ledger v22 — v19 frame plus a final-steps profit lock-in.
+// BTC Ledger v26 — v22 frame plus momentum-turned dip staging.
 //
 // Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
@@ -30,6 +30,20 @@
 // banking the winner costs nothing in fees. The change measured better
 // on practice without weakening mirror, perturbation or bootstrap
 // gates. See PROGRESS.md for the variant ledger.
+//
+// v26 changes one entry rule on top of v22: a deep-dip entry whose
+// momentum score has already turned positive is staged — 55% of the
+// intended size now, the remainder only once price closes back above
+// the entry fill price (or the base has held 12 steps). Such entries
+// buy a relief bounce inside the dip rather than the capitulation
+// itself, and they are the ones that roll over into a second leg down;
+// staging keeps only the first tranche exposed to that excursion while
+// preserving the full intended size for the bounce that proves itself.
+// The top-up completes the original thesis without re-anchoring it:
+// exit logic keeps reading the first tranche's fill price. Entries
+// with the score still deeply negative buy the fall itself and keep
+// full size. Practice 1.1692 (v22: 1.1661) with mirror, perturbation,
+// segment and bootstrap gates all at or above v22; see PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -55,6 +69,9 @@ type Pos = {
   trailTrimmed: boolean;
   spikeDone: boolean;
   lockDone: boolean; // final-steps profit lock-in fired
+  dipIntended: number; // v26: intended full dip size before tranche split (0 = unstaged)
+  dipTrigPx: number; // v26: close at dip decision (strength anchor)
+  dipTopped: boolean; // v26: top-up tranche already bought
   divDone: boolean;
   ddgStep: number;
   convBits: number; // bitmask of conversion qualification over the last 3 steps
@@ -64,7 +81,7 @@ type Pos = {
   trailStreak: number; // consecutive steps price closed below the trail line
 };
 type Pending =
-  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean }
+  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean; dipIntended?: number; dipTrigPx?: number }
   | { kind: "sell"; qty: bigint; gain: number; frac: number };
 type Ind = {
   r2: number; r4: number; r8: number; r12: number; r24: number; r48: number;
@@ -223,7 +240,7 @@ const HOLD: Decision = { action: "hold" };
 // Buy `frac` of total holdings. Trend buys that would strand 5-20% cash
 // (below the 20% minimum trade) top up to leave 3%; dip buys keep their
 // volatility-scaled size unless already near-full.
-function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false): Decision {
+function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0): Decision {
   let reserved = 0n;
   for (const x of ASSETS) {
     const p = pending[x];
@@ -246,7 +263,7 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
     if (pct < 20) return HOLD;
     spend2 = (E * BigInt(pct)) / 100n;
   }
-  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim };
+  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim, dipIntended, dipTrigPx };
   if (!pos[a]) lastEntry[a] = stepCount; // fresh entry: start the churn brake
   return { action: "buy", pct };
 }
@@ -285,10 +302,19 @@ function applyFill(a: string, open: number, s: number): void {
           shockTrimmed: false, pbArmed: true, ytrailTrimmed: false, trailTrimmed: false,
           spikeDone: false, divDone: false, ddgStep: -99, lockDone: false,
           convBits: 0, beStreak: 0, trailStreak: 0, troughPx: open, reclaim: p.reclaim === true,
+          dipIntended: p.dipIntended ?? 0, dipTrigPx: p.dipTrigPx ?? 0, dipTopped: (p.dipIntended ?? 0) <= 0,
         };
       } else {
         const newQty = old.qty + q;
-        old.entryPx = (old.entryPx * Number(old.qty) + open * Number(q)) / Number(newQty);
+        // v26 thesis anchor: a staged dip's top-up completes the
+        // original thesis, it does not re-anchor it. Blending the
+        // top-up price into entryPx would move every gain-based exit
+        // (rollover, conversion, breakeven lock) for a position whose
+        // thesis entry never changed, so the exit logic keeps reading
+        // the first tranche's fill price.
+        if (!(p.mode === "dip" && old.dipIntended > 0)) {
+          old.entryPx = (old.entryPx * Number(old.qty) + open * Number(q)) / Number(newQty);
+        }
         old.qty = newQty;
       }
     }
@@ -373,6 +399,25 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       if (smooth / ps.entryPx - 1 <= stop) return doSell(a, 1.0, E, gain);
     } else if (smooth < ps.troughPx * 0.992 || gain <= -0.032) {
       return doSell(a, 1.0, E, gain);
+    }
+    // v26 staged-entry top-up: complete the intended dip size once
+    // price closes back above the thesis entry price with the regime
+    // not collapsing (the bounce has reclaimed the entry, so the
+    // top-up buys strength at no worse than the original entry), or
+    // once the base has held for 12 steps without breaking down. The
+    // strength trigger needs at least two steps of age, so a single
+    // noisy close at the entry price cannot complete the size.
+    if (!ps.dipTopped && age >= 2 && age <= 24 && gain > -0.008 && close >= ps.entryPx * 1.001 && sn !== null && sn.avgR24 > -0.012) {
+      const expNow = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
+      const rest = ps.dipIntended - expNow;
+      ps.dipTopped = true;
+      if (rest >= 0.20) return doBuy(a, rest, E, "dip", ps.entryDepth);
+    }
+    if (!ps.dipTopped && age >= 12 && gain > -0.008 && sn !== null && sn.avgR24 > -0.012) {
+      const expNow = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
+      const rest = ps.dipIntended - expNow;
+      ps.dipTopped = true;
+      if (rest >= 0.20) return doBuy(a, rest, E, "dip", ps.entryDepth);
     }
     // Convert to a trend position when the bounce becomes a trend birth.
     // Four paths, so no single threshold is load-bearing: (1) 24-bar
@@ -680,7 +725,17 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
         else if (arm.depth >= 0.014) base = PAR.dipBase2;
         else base = PAR.dipBase1;
         const vf = Math.max(PAR.dipVfFloor, Math.min(1.0, Math.sqrt(PAR.volRef / Math.max(me.sig, 0.0012))));
-        return doBuy(a, (base / 100) * scale * vf, E, "dip", arm.depth);
+        const intended = (base / 100) * scale * vf;
+        // v26 momentum-turned staging: a dip entry whose momentum score
+        // has already turned positive is buying a relief bounce inside
+        // the dip rather than the capitulation itself; those entries
+        // are the ones that roll over into a second leg down. Stage
+        // them (first tranche now, remainder on strength confirmation)
+        // so only the first tranche carries the rollover excursion.
+        // Entries with the score still deeply negative buy the fall
+        // itself and keep full size.
+        if (me.score > -0.2) return doBuy(a, intended * 0.55, E, "dip", arm.depth, false, intended, close);
+        return doBuy(a, intended, E, "dip", arm.depth);
       }
     }
   }
