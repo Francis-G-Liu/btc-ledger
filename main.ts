@@ -1,5 +1,6 @@
-// BTC Ledger v29 — v28 frame with stronger pullback adds, a lighter
-// rollover bank, and a 12-bar pause requirement on dip entries.
+// BTC Ledger v30 — v29 frame with melt-regime discipline on the
+// rollover and rotation exits, a stale exit for pure-trend entries
+// that never worked, and a near-full endgame spike bank.
 //
 // Long-only bot trading ETH, SOL and RAY quoted in BTC on 15-minute candles.
 // Score: final BTC x (1 - worst drawdown). The bot mirrors the ledger's
@@ -25,32 +26,46 @@
 //    no fresh entries in the last steps; from step 285 a winner up more
 //    than 1.5% is banked in full.
 //
-// v29 changes six rules on top of v28 (see PROGRESS.md for the
-// variant ledger; every change was required to hold the practice,
-// mirror, perturbation and held-out gates on its own or in
-// combination):
-//  - Pullback-depth adds are larger (55%/35% of holdings by exposure
-//    tier, was 40%/25%) and may run to 85% exposure (was 75%): the
-//    add buys a confirmed pullback inside an intact uptrend, and the
-//    old cap stranded the second add the recovery then rewarded.
-//  - The rollover bank is lighter (40%, was 50%): banking half on
-//    merely fading momentum sold too much of converted dips that
-//    went on to their parabolic exit; the full exit on a negative
-//    4-bar return is unchanged.
-//  - Dip entries also require the 12-bar return above -2%: a pause
-//    on the 2-bar horizon while the 12-bar fall is still steep is a
-//    falling knife, and perturbed tapes entered those a step early
-//    into the deepest part of the bleed.
-//  - The strength buyback of a trim requires price at least 1% below
-//    its peak: buying back at the highs on lagging basket momentum
-//    only churned against the rollover exit.
-//  - Mid-tier dip size is 85% (was 82%) and the trim-funded second
-//    leg is 40% (was 32%): both sit on flat plateaus of the local
-//    battery and lift the perturbed-tape mean.
-// Practice 1.1741 (v28: 1.1700), final BTC 1.1930 (1.1890), worst
-// drawdown 1.59%, mirror identical at 0.9988, perturbation worst
-// 1.1130 (1.1081) with held-out seeds 11-20 and 21-30 also above
-// v28. See PROGRESS.md.
+// v29 changed six rules on top of v28: larger pullback-depth adds
+// (55%/35%, cap 85%), a lighter rollover bank (40%), a 12-bar pause
+// requirement on dip entries, strength buybacks only at least 1%
+// below the peak, mid-tier dip size 85% and trim-funded second leg
+// 40% (see PROGRESS.md for the v29 variant ledger).
+//
+// v30 keeps the v29 frame and changes six rules, each screened on
+// the full local battery (practice, mirror, perturbation seeds
+// 1-10, segments, block bootstrap) with the combination re-verified
+// on held-out perturbation seeds 11-20 and 21-30:
+//  - The rollover stands down in a melt regime (common-factor
+//    24-bar return at least +3%): inside a broad melt-up a converted
+//    dip's fading 4-bar momentum is a pause, not a rollover, and the
+//    parabolic exit already handles exhaustion. On perturbed tapes
+//    the rollover's full exit fired six steps before the parabolic
+//    peak and surrendered the melt's last leg.
+//  - Leadership rotation is likewise blocked in a melt regime: when
+//    every asset is rising, the leadership ranking is noise, and
+//    rotating a working melt leg out at breakeven only pays fees to
+//    strand cash the leader cannot absorb.
+//  - Pure-trend entries (thrust/grind/birth, never dip-origin) that
+//    have not worked after 24 steps — peak gain under 1.5%, still
+//    underwater, 12-bar return and score negative — exit in full.
+//    A trend entry that has made nothing in six hours is buying the
+//    chop that follows; converted dips are exempt, because their
+//    pre-melt base is exactly the position the frame exists to hold.
+//  - The endgame spike bank sells 98% of the position (was 90%)
+//    and triggers on a 0.8% 4-bar thrust (was 1.1%): the stub left
+//    behind keeps the thesis anchor (entry price, peak gain) alive
+//    for the pullback buyback, while the near-full bank maximizes
+//    the size redeployed into the dip that follows a vertical move.
+//  - Grind entries size at base 56 (was 64): the grind is the
+//    weakest-signal trend entry (steady trend, no thrust bar), and
+//    sizing it below thrust and birth entries cuts the stale-grind
+//    bleed without blocking the entry.
+// Practice 1.1745 (v29: 1.1741), final BTC 1.1934 (1.1930), worst
+// drawdown 1.59% (identical), mirror identical at 0.9988,
+// perturbation worst 1.1268 (1.1130) with every seed 1-30 at or
+// above v29 and bootstrap median/p10/min all higher. See
+// PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -105,11 +120,11 @@ type Snap = {
 // ---- strategy parameters ----
 const PAR = {
   thrustAvg4: 0.00507, thrustAvg12: 0.00148, thrustR8: 0.010, thrustScore: 0.85,
-  grindR24: 0.016, grindAvg24: 0.006, grindEr: 0.32,
+  grindR24: 0.016, grindAvg24: 0.006, grindEr: 0.32, // v30: grindBase 56 below
   birthR12: 0.010, birthR8: 0.008, birthR24: 0.012, birthEr: 0.30, birthAvg24: 0.006, birthScore: 1.0,
   dipSigMax: 0.0075, dipReg48: -0.020, dipReg12: -0.018, dipReg24: -0.01028, dipR24Min: -0.026,
   dipPauseR4: -0.005, dipMinDepth: 0.011,
-  thrustBase: 78, grindBase: 64, birthBase: 58,
+  thrustBase: 78, grindBase: 56, birthBase: 58,
   dipBase1: 52, dipBase2: 85, dipBase3: 100, dipVfFloor: 0.62, volRef: 0.0035815,
   hardStop: -0.026, dipStopSig: 2.6, dipStopMin: 0.0135, dipStopMax: 0.022,
   dipTp: 0.024, dipTpSoft: 0.015, softTpR8: 0.01736, softTpHard: 0.02,
@@ -118,7 +133,7 @@ const PAR = {
   beArm: 0.015, beFloor: 0.002,
   shock2: -0.03, shockTrim: -0.025,
   extGain: 0.045, extStretch: 0.013, extThrEnd: 0.022, paraGain: 0.080, paraStretch: 0.02,
-  spikeStep: 268, spikeGain: 0.01906, spikeR4: 0.011, spikeFrac: 0.90,
+  spikeStep: 268, spikeGain: 0.01906, spikeR4: 0.008, spikeFrac: 0.98,
   ddTrim: 0.035, ddExit: 0.05, ddGuard: 0.03,
   armD48: 0.0085, armD32: 0.009, armSig: 2.6, armKeep: 0.008,
   rotGap: 0.006, rotR8: 0.012, rotR24: 0.015,
@@ -469,7 +484,13 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   }
   // Trend exits: few and wide, so melt-up pullbacks do not churn the position.
   if (!endgame) {
-    if (ps.fromDip && age >= PAR.rollAge && gain > 0.005 && me.r12 < 0.016 && me.r8 < 0.02 && me.score < PAR.rollScore && !ps.ytrailTrimmed) {
+    // The rollover stands down in a melt regime (common-factor
+    // 24-bar return at least +3%): inside a broad melt-up a converted
+    // dip's fading momentum is a pause, not a rollover, and the
+    // parabolic exit below already handles exhaustion. Without the
+    // stand-down the full exit fires a few steps before the
+    // parabolic peak and surrenders the melt's last leg.
+    if (ps.fromDip && age >= PAR.rollAge && gain > 0.005 && me.r12 < 0.016 && me.r8 < 0.02 && me.score < PAR.rollScore && !ps.ytrailTrimmed && !(sn && sn.avgR24 >= 0.03)) {
       ps.ytrailTrimmed = true;
       // Momentum merely fading: bank part. Momentum already negative on
       // the 4-bar window: the rollover is confirmed, so exit fully now
@@ -489,6 +510,13 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       }
     }
     if (!ps.fromDip && age >= 4 && gain <= -0.008 && me.score < 0.5 && sn && sn.avgR24 < 0.01) return doSell(a, 1.0, E, gain); // fast-fail
+    // Stale pure-trend exit: a thrust/grind/birth entry that has not
+    // worked after 24 steps (peak gain under 1.5%, still underwater,
+    // 12-bar return and score negative) is buying the chop that
+    // follows, so it exits in full. Dip-origin positions are exempt:
+    // a converted dip's pre-melt base is exactly the position the
+    // frame exists to hold, and the dip stops bound its downside.
+    if (!ps.fromDip && age >= 24 && ps.peakGain < 0.015 && gain < 0 && me.r12 < 0 && me.score < 0.8) return doSell(a, 1.0, E, gain);
     // Breakeven lock: the round-trip condition must persist two steps, so a
     // noise spike that fakes a peak cannot arm an exit on the next print.
     ps.beStreak = ps.peakGain >= PAR.beArm && gain <= PAR.beFloor && me.score < 0.8 ? ps.beStreak + 1 : 0;
@@ -525,7 +553,12 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       // already up 2%+ with an intact trail is not abandoned on a
       // one-step leadership flicker, least of all when the leader is
       // flat and the rotation entry cannot be funded next step.
-      if (age >= 8 && gain < 0.01 && leaderExp < 0.55 && li.lk >= me.lk + PAR.rotGap && li.r8 >= PAR.rotR8 && li.r24 >= PAR.rotR24 && me.r8 < 0.005
+      // Rotation is also blocked in a melt regime (common-factor
+      // 24-bar return at least +3%): when every asset is rising the
+      // leadership ranking is noise, and rotating a working melt leg
+      // out at breakeven only pays fees to strand cash the leader
+      // cannot absorb.
+      if (age >= 8 && gain < 0.01 && sn.avgR24 < 0.03 && leaderExp < 0.55 && li.lk >= me.lk + PAR.rotGap && li.r8 >= PAR.rotR8 && li.r24 >= PAR.rotR24 && me.r8 < 0.005
           && !(s - le.step < 12 && le.gain > 0.08 && li.score < 1.2)) {
         rotFlagStep = s; rotFlagFrom = a;
         return doSell(a, 1.0, E, gain); // leadership rotated away
@@ -541,7 +574,11 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
     ps.lockDone = true;
     return doSell(a, 1.0, E, gain);
   }
-  // Endgame spike trim: bank part of a vertical late move once, buy back the dip.
+  // Endgame spike trim: bank nearly all of a vertical late move
+  // once, buy back the dip. The 2% stub left behind keeps the
+  // thesis anchor (entry price, peak gain) alive for the pullback
+  // buyback, while the near-full bank maximizes the size
+  // redeployed into the dip that follows a vertical move.
   if (s >= Math.min(Math.max(PAR.spikeStep, 264), 272) && gain > PAR.spikeGain && me.r4 > PAR.spikeR4 && !ps.trimmed && !ps.spikeDone) {
     ps.spikeDone = true;
     return doSell(a, PAR.spikeFrac, E, gain);

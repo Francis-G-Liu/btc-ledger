@@ -1,4 +1,4 @@
-# BTC Ledger v29
+# BTC Ledger v30
 
 [![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)](https://make.fun/?ref=weyfgvzj)
 
@@ -21,7 +21,15 @@ sizing above reference volatility. v29 enlarges the pullback-depth
 adds (55%/35%, exposure cap 85%), lightens the rollover bank to 40%,
 requires the 12-bar fall to have paused before a dip entry, keeps
 strength buybacks of trims at least 1% below the peak, and sizes the
-mid-tier dip and trim-funded second leg a touch larger.
+mid-tier dip and trim-funded second leg a touch larger. v30 adds
+melt-regime discipline: the rollover and leadership rotation stand
+down while the common factor is up at least 3% over 24 bars (inside
+a melt-up, fading momentum is a pause and the leadership ranking is
+noise; the parabolic exit handles exhaustion), pure-trend entries
+that have not worked after 24 steps exit in full (converted dips
+exempt), the endgame spike bank sells 98% on a 0.8% 4-bar thrust
+(the stub keeps the buyback's thesis anchor alive), and grind
+entries size a touch smaller.
 It mirrors the ledger's exact integer accounting
 internally (next-open fills, 0.3% fee, percent-of-holdings sizing,
 pending buys reserving cash), so its two graded runs make identical
