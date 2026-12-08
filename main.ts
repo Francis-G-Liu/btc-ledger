@@ -1,5 +1,6 @@
-// BTC Ledger v31 — v30 frame with a faded-winner final-steps
-// profit lock-in (below). Everything else is v30 unchanged.
+// BTC Ledger v32 — v31 frame with late-leg staging, a later
+// diversify trim, and a stricter grind efficiency gate (below).
+// Everything else is v31 unchanged.
 //
 // v30 kept the v29 frame with melt-regime discipline on the
 // rollover and rotation exits, a stale exit for pure-trend entries
@@ -83,6 +84,40 @@
 // (11-20, 21-30), fresh seeds 31-40, segments and block
 // bootstrap are identical or higher, and no perturbed tape
 // scores below v30. See PROGRESS.md.
+//
+// v32 changes three rules, each screened on the full local
+// battery (practice, mirror, perturbation seeds 1-10, segments,
+// block bootstrap) with the combination re-verified on held-out
+// perturbation seeds 11-20, 21-30 and fresh seeds 31-40:
+//  - The diversify trim waits for a gain above 8.5% (was 6%): a
+//    concentrated winner still short of its parabolic zone keeps
+//    compounding instead of selling a fifth to fund a second leg
+//    a few steps before its own parabolic exit frees all the
+//    cash at a higher price. On practice the RAY trim at step
+//    245 sold at 23.74 to fund an ETH leg that went sideways
+//    while RAY ran to its 24.68 parabolic exit; waiting lets
+//    the exit fund both melt legs directly.
+//  - Late basket/diversify/thrust-basket legs (step 240+) are
+//    staged: 60% of the intended size now, the remainder on a
+//    pullback turn, on strength after six steps, or after 12
+//    steps if the leg has not broken down. Only the first
+//    tranche carries the entry-mark dip that sets the scored
+//    drawdown late in the window, and the top-up buys that dip.
+//    Staging is cash-aware (the effective intended size is
+//    capped by available cash and abandoned when the remainder
+//    would fall under the 20% minimum trade), the top-up never
+//    fires after a trim or spike bank, and ordinary adds stand
+//    down while a staged leg awaits its top-up so they cannot
+//    spend the tranche cash at the local top.
+//  - Grind entries require efficiency at least 0.36 (was 0.32):
+//    the weakest-signal trend entry needs a cleaner path, which
+//    blocks the marginal grind that bled on perturbed tapes.
+// Practice 1.1865 (v31: 1.1754), final BTC 1.2039 (1.1943),
+// worst drawdown 1.44% (1.59%), mirror identical at 0.9988,
+// perturbation worst 1.1295 (1.1268), held-out worsts 1.1377
+// (1.1346) and 1.0852 (identical), fresh seeds 31-40 mean
+// 1.1566 (1.1489), segments and block bootstrap identical.
+// See PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -108,6 +143,8 @@ type Pos = {
   trailTrimmed: boolean;
   spikeDone: boolean;
   lockDone: boolean; // final-steps profit lock-in fired
+  legIntended: number; // v32: intended full late-leg size before tranche split (0 = unstaged)
+  legTopped: boolean; // v32: leg top-up tranche already bought
   dipIntended: number; // v26: intended full dip size before tranche split (0 = unstaged)
   dipTrigPx: number; // v26: close at dip decision (strength anchor)
   dipTopped: boolean; // v26: top-up tranche already bought
@@ -120,7 +157,7 @@ type Pos = {
   trailStreak: number; // consecutive steps price closed below the trail line
 };
 type Pending =
-  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean; dipIntended?: number; dipTrigPx?: number }
+  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean; dipIntended?: number; dipTrigPx?: number; legIntended?: number }
   | { kind: "sell"; qty: bigint; gain: number; frac: number };
 type Ind = {
   r2: number; r4: number; r8: number; r12: number; r24: number; r48: number;
@@ -137,7 +174,7 @@ type Snap = {
 // ---- strategy parameters ----
 const PAR = {
   thrustAvg4: 0.00507, thrustAvg12: 0.00148, thrustR8: 0.010, thrustScore: 0.85,
-  grindR24: 0.016, grindAvg24: 0.006, grindEr: 0.32, // v30: grindBase 56 below
+  grindR24: 0.016, grindAvg24: 0.006, grindEr: 0.36, // v30: grindBase 56 below
   birthR12: 0.010, birthR8: 0.008, birthR24: 0.012, birthEr: 0.30, birthAvg24: 0.006, birthScore: 1.0,
   dipSigMax: 0.0075, dipReg48: -0.020, dipReg12: -0.018, dipReg24: -0.01028, dipR24Min: -0.026,
   dipPauseR4: -0.005, dipMinDepth: 0.011,
@@ -283,7 +320,7 @@ const HOLD: Decision = { action: "hold" };
 // Buy `frac` of total holdings. Trend buys that would strand 5-20% cash
 // (below the 20% minimum trade) top up to leave 3%; dip buys keep their
 // volatility-scaled size (v28: dip buys never top up; see doBuy).
-function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0): Decision {
+function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0, legIntended = 0): Decision {
   let reserved = 0n;
   for (const x of ASSETS) {
     const p = pending[x];
@@ -299,7 +336,23 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
   // keep their volatility-scaled size even when near-full: topping a dip
   // up to 97% undoes the volatility discount on exactly the entries
   // whose size was cut for risk.
-  if (mode === "trend" && leftover > 0.05 * eNum && leftover < 0.20 * eNum) {
+  // v32 staged late-leg sizing: the effective intended size is
+  // capped by available cash so the first tranche leaves the
+  // remainder in cash for the top-up; staging is abandoned (the
+  // full effective size buys at once) when the remainder would
+  // fall under the 20% minimum trade. Staged buys never take the
+  // leave-3% top-up below: stranding the tranche cash is the point.
+  if (legIntended > 0) {
+    const trancheFrac = frac / legIntended;
+    const eff = Math.min(legIntended, cashNum / eNum);
+    if (eff * (1 - trancheFrac) >= 0.20) {
+      spend = trancheFrac * eff * eNum;
+      legIntended = eff;
+    } else {
+      spend = eff * eNum;
+      legIntended = 0;
+    }
+  } else if (mode === "trend" && leftover > 0.05 * eNum && leftover < 0.20 * eNum) {
     spend += leftover - 0.03 * eNum;
   }
   if (spend <= 0) return HOLD;
@@ -310,7 +363,7 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
     if (pct < 20) return HOLD;
     spend2 = (E * BigInt(pct)) / 100n;
   }
-  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim, dipIntended, dipTrigPx };
+  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim, dipIntended, dipTrigPx, legIntended };
   if (!pos[a]) lastEntry[a] = stepCount; // fresh entry: start the churn brake
   return { action: "buy", pct };
 }
@@ -350,6 +403,7 @@ function applyFill(a: string, open: number, s: number): void {
           spikeDone: false, divDone: false, ddgStep: -99, lockDone: false,
           convBits: 0, beStreak: 0, trailStreak: 0, troughPx: open, reclaim: p.reclaim === true,
           dipIntended: p.dipIntended ?? 0, dipTrigPx: p.dipTrigPx ?? 0, dipTopped: (p.dipIntended ?? 0) <= 0,
+          legIntended: p.legIntended ?? 0, legTopped: (p.legIntended ?? 0) <= 0,
         };
       } else {
         const newQty = old.qty + q;
@@ -515,10 +569,14 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
       return doSell(a, me.r4 < 0 ? 1.0 : PAR.rollFrac, E, gain);
     }
     // Diversify trim: a qualified flat asset asked for cash (divReq).
+    // The trim waits for a gain above 8.5%: a concentrated winner
+    // still short of its parabolic zone keeps compounding instead of
+    // selling a fifth to fund a second leg a few steps before its
+    // own parabolic exit frees all the cash at a higher price.
     // Inside the parabolic zone the trim stands down: the full parabolic
     // exit is about to free all the cash anyway, and trimming a fifth
     // one step early only sells that slice at a lower price.
-    if (!ps.divDone && age >= 16 && gain > 0.06 && sn && sn.avgR24 >= 0.02 && !(gain > PAR.paraGain && ((me.emaF > 0 ? close / me.emaF - 1 : 0) > 0.018 || me.r4 > 0.022))) {
+    if (!ps.divDone && age >= 16 && gain > 0.085 && sn && sn.avgR24 >= 0.02 && !(gain > PAR.paraGain && ((me.emaF > 0 ? close / me.emaF - 1 : 0) > 0.018 || me.r4 > 0.022))) {
       const expA = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
       if (expA > 0.60 && divReq && divReq.asset !== a && s - divReq.step <= 2) {
         ps.divDone = true;
@@ -627,8 +685,36 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   // Reclaim-origin positions may not add until they are seasoned (16+
   // steps) or clearly working (+3%): a reclaim that is only bouncing
   // must not pyramid into a failing tape.
+  // v32 staged late-leg top-up: complete the intended leg size on a
+  // pullback turn (price at least 0.5% off its peak, turning up on the
+  // bar, melt intact), on strength after six steps (price 0.8% above
+  // entry with momentum), or after 12 steps if the leg has not broken
+  // down. Staging a late leg keeps only the first tranche exposed to
+  // the entry-mark dip that sets the scored drawdown, while the
+  // top-up buys that dip or confirms the leg at a bounded premium.
+  // The top-up never fires after a trim or spike bank (the buyback
+  // paths own re-entry then), expires after 16 steps, and is marked
+  // done only when its buy is actually placed. While any staged leg
+  // awaits its top-up the cash is reserved: ordinary adds stand down
+  // so they cannot spend the tranche cash at the local top the
+  // staging exists to avoid.
+  if (!ps.legTopped && age > 16) ps.legTopped = true;
+  if (!ps.legTopped && !ps.trimmed && !ps.spikeDone && age >= 2 && s < 280 && gain > -0.025 && sn !== null && sn.avgR24 >= 0.01
+      && ((close <= ps.peakPx * 0.995 && closes[a].length >= 2 && close > closes[a][closes[a].length - 2] && me.r2 > -0.002)
+          || (age >= 6 && close >= ps.entryPx * 1.008 && me.score >= 0.8)
+          || (age >= 12 && gain > -0.015))) {
+    const expNow = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
+    const rest = ps.legIntended - expNow;
+    if (rest >= 0.20) {
+      const d = doBuy(a, rest, E, "trend", 0);
+      if (d.action === "buy") { ps.legTopped = true; return d; }
+    } else {
+      ps.legTopped = true;
+    }
+  }
   const exp = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
-  if (s < 280 && exp < 0.90 && !(ps.reclaim && age < 16 && gain < 0.03)) {
+  const legPending = ASSETS.some((x) => pos[x] && pos[x]!.legIntended > 0 && !pos[x]!.legTopped);
+  if (s < 280 && exp < 0.90 && !legPending && !(ps.reclaim && age < 16 && gain < 0.03)) {
     if (ps.trimmed && s - ps.trimStep >= 3 && close <= ps.trimPx * 0.995 && stretch <= 0.005 && close < ps.peakPx * 0.985
         && me.score >= 1.0 && me.r4 >= 0 && me.r24 > 0.005 && sn && (sn.leader === a || s >= Math.max(PAR.endgame, 252))) {
       ps.trimmed = false;
@@ -690,7 +776,9 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
     if (sn.full && sn.avgR4 >= 0.007 && sn.avgR12 >= 0.002 && sn.breadth >= 2 && sn.avgR24 >= 0.015
         && me.score >= PAR.basketScore && me.r8 >= PAR.basketR8 && expTotal + pendExp < PAR.basketCap
         && s - le.step >= basketCool && s < Math.max(PAR.endgame, 252)) {
-      return doBuy(a, PAR.basketFrac * riskScale(s), E, "trend", 0);
+      const intended = PAR.basketFrac * riskScale(s);
+      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      return doBuy(a, intended, E, "trend", 0);
     }
     // Trim-funded second leg: after a trim, freed cash may fund a strong leg.
     const anyTrimmed = ASSETS.some((x) => pos[x] && pos[x]!.trimmed);
@@ -708,7 +796,9 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
     // The requester buys once the trim cash lands.
     if (divReq && divReq.asset === a && s - divReq.step <= 4 && expTotal + pendExp < 0.85 && me.score >= 0.7 && me.r8 >= 0.006) {
       divReq = null;
-      return doBuy(a, PAR.leg2Frac * riskScale(s), E, "trend", 0);
+      const intended = PAR.leg2Frac * riskScale(s);
+      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      return doBuy(a, intended, E, "trend", 0);
     }
     // Dip second position while another dip is held, exposure capped.
     const anyDip = ASSETS.some((x) => pos[x] && pos[x]!.mode === "dip");
@@ -754,7 +844,11 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
   // thrust may enter, not only the leader.
   const thrust = sn.full && sn.avgR4 >= PAR.thrustAvg4 && sn.avgR12 >= PAR.thrustAvg12 && sn.breadth >= 2;
   if (thrust && sn.avgR24 >= 0.02 && me.score >= PAR.basketScore && me.r8 >= PAR.basketR8) {
-    if (!(softBlock && me.score < 1.5)) return doBuy(a, PAR.tbFrac * scale, E, "trend", 0);
+    if (!(softBlock && me.score < 1.5)) {
+      const intended = PAR.tbFrac * scale;
+      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      return doBuy(a, intended, E, "trend", 0);
+    }
   }
   // Thrust entry: common-factor move, leader only, confirmed regime.
   if (sn.leader === a && thrust && sn.avgR24 >= 0.012 && me.er32 >= 0.30 && me.r8 >= PAR.thrustR8 && me.score >= PAR.thrustScore) {
@@ -770,7 +864,9 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
   // Grind entry: steady leader trend without a thrust bar. The 12-bar
   // return must still be non-negative: a 24-bar gain with a flat or
   // falling last 12 bars is a stalled trend, and entering it buys the
-  // chop that follows.
+  // chop that follows. The efficiency floor is 0.36: the grind is the
+  // weakest-signal trend entry, and a path that wandered to its gain
+  // is chop, not a trend worth buying.
   if (sn.full && sn.leader === a && me.r24 >= PAR.grindR24 && sn.avgR24 >= PAR.grindAvg24
       && me.er32 >= PAR.grindEr && me.emaF > me.emaS && me.r12 >= 0 && !softBlock) {
     return doBuy(a, volSize(PAR.grindBase, me.sig) * scale, E, "trend", 0);

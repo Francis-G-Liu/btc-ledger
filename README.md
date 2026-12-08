@@ -1,6 +1,8 @@
-# BTC Ledger v31
+# BTC Ledger v32
 
-[![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)](https://make.fun/?ref=weyfgvzj)
+[![make.fun · u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![rank](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Francis-G-Liu/btc-ledger/rank.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
+[![reward](https://make.fun/badge/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4/Francis-G-Liu/btc-ledger/reward.svg)](https://make.fun/bounty/u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4?utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4)
 
 A long-only trading bot for the make.fun **BTC Ledger** competition: it
 trades ETH, SOL and RAY against BTC on 15-minute candles, starting from
@@ -34,7 +36,15 @@ lock-in: from step 285 a position up more than 1.2% that has faded
 off its peak is banked in full, where v30 required 1.5% outright —
 banking a faded winner two steps early protects the scored
 drawdown at no fee cost, while a winner still making highs keeps
-its last two steps.
+its last two steps. v32 waits longer before diversifying out of a
+concentrated winner (the diversify trim now needs a gain above
+8.5%, so the winner's own parabolic exit funds the second legs at
+a higher price instead of a fifth being sold early), stages late
+basket/diversify/thrust-basket legs (60% now, the remainder on a
+pullback turn, on strength, or after 12 steps — only the first
+tranche carries the entry-mark dip that sets the scored
+drawdown), and requires a cleaner path for grind entries
+(efficiency at least 0.36).
 It mirrors the ledger's exact integer accounting
 internally (next-open fills, 0.3% fee, percent-of-holdings sizing,
 pending buys reserving cash), so its two graded runs make identical
