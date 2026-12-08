@@ -98,7 +98,7 @@
 //    while RAY ran to its 24.68 parabolic exit; waiting lets
 //    the exit fund both melt legs directly.
 //  - Late basket/diversify/thrust-basket legs (step 240+) are
-//    staged: 60% of the intended size now, the remainder on a
+//    staged: 55% of the intended size now, the remainder on a
 //    pullback turn, on strength after six steps, or after 12
 //    steps if the leg has not broken down. Only the first
 //    tranche carries the entry-mark dip that sets the scored
@@ -145,6 +145,10 @@ type Pos = {
   lockDone: boolean; // final-steps profit lock-in fired
   legIntended: number; // v32: intended full late-leg size before tranche split (0 = unstaged)
   legTopped: boolean; // v32: leg top-up tranche already bought
+  bbIntended: number; // v34: intended full buyback exposure before tranche split (0 = unstaged)
+  bbStep: number; // v34: fill step of the buyback first tranche
+  bbTopped: boolean; // v34: buyback top-up tranche already bought
+  bbPx: number; // v34: first buyback tranche fill price
   dipIntended: number; // v26: intended full dip size before tranche split (0 = unstaged)
   dipTrigPx: number; // v26: close at dip decision (strength anchor)
   dipTopped: boolean; // v26: top-up tranche already bought
@@ -157,7 +161,7 @@ type Pos = {
   trailStreak: number; // consecutive steps price closed below the trail line
 };
 type Pending =
-  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean; dipIntended?: number; dipTrigPx?: number; legIntended?: number }
+  | { kind: "buy"; spend: bigint; mode: "trend" | "dip"; entryDepth: number; sig: number; reclaim?: boolean; dipIntended?: number; dipTrigPx?: number; legIntended?: number; bbIntended?: number }
   | { kind: "sell"; qty: bigint; gain: number; frac: number };
 type Ind = {
   r2: number; r4: number; r8: number; r12: number; r24: number; r48: number;
@@ -320,7 +324,7 @@ const HOLD: Decision = { action: "hold" };
 // Buy `frac` of total holdings. Trend buys that would strand 5-20% cash
 // (below the 20% minimum trade) top up to leave 3%; dip buys keep their
 // volatility-scaled size (v28: dip buys never top up; see doBuy).
-function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0, legIntended = 0): Decision {
+function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryDepth: number, reclaim = false, dipIntended = 0, dipTrigPx = 0, legIntended = 0, bbIntended = 0, reserveFrac = 0): Decision {
   let reserved = 0n;
   for (const x of ASSETS) {
     const p = pending[x];
@@ -352,8 +356,35 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
       spend = eff * eNum;
       legIntended = 0;
     }
+  } else if (bbIntended > 0) {
+    // v34 staged buyback sizing: replicate the unstaged buyback spend
+    // (buybackFrac, topped up to leave 3% cash when it would strand
+    // 5-20%), then buy only the first tranche of it now. The intended
+    // full exposure (tranche target plus the stub the trim left) is
+    // recorded so the top-up can complete it on a pullback turn.
+    const stubExp = pos[a] ? Number((pos[a]!.qty * BigInt(Math.round(latest[a]))) / P) / eNum : 0;
+    let base = frac * eNum;
+    if (base > cashNum) base = cashNum;
+    const lo = cashNum - base;
+    if (lo > 0.05 * eNum && lo < 0.20 * eNum) base += lo - 0.03 * eNum;
+    const eff = base / eNum;
+    if (eff * 0.28 >= 0.15) {
+      spend = 0.72 * base;
+      bbIntended = eff + stubExp;
+    } else {
+      spend = base;
+      bbIntended = 0;
+    }
   } else if (mode === "trend" && leftover > 0.05 * eNum && leftover < 0.20 * eNum) {
     spend += leftover - 0.03 * eNum;
+  }
+  // v34: a staged buyback's completion cash is reserved; other adds
+  // may spend only the unreserved cash, so a second asset's add
+  // cannot strand the top-up below the minimum trade.
+  if (reserveFrac > 0) {
+    const cap = cashNum - reserveFrac * eNum;
+    if (cap < 0.20 * eNum) return HOLD;
+    if (spend > cap) spend = cap;
   }
   if (spend <= 0) return HOLD;
   let pct = Math.max(20, Math.min(100, Math.floor((spend / eNum) * 100)));
@@ -363,7 +394,7 @@ function doBuy(a: string, frac: number, E: bigint, mode: "trend" | "dip", entryD
     if (pct < 20) return HOLD;
     spend2 = (E * BigInt(pct)) / 100n;
   }
-  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim, dipIntended, dipTrigPx, legIntended };
+  pending[a] = { kind: "buy", spend: spend2, mode, entryDepth, sig: ind(a).sig, reclaim, dipIntended, dipTrigPx, legIntended, bbIntended };
   if (!pos[a]) lastEntry[a] = stepCount; // fresh entry: start the churn brake
   return { action: "buy", pct };
 }
@@ -404,6 +435,7 @@ function applyFill(a: string, open: number, s: number): void {
           convBits: 0, beStreak: 0, trailStreak: 0, troughPx: open, reclaim: p.reclaim === true,
           dipIntended: p.dipIntended ?? 0, dipTrigPx: p.dipTrigPx ?? 0, dipTopped: (p.dipIntended ?? 0) <= 0,
           legIntended: p.legIntended ?? 0, legTopped: (p.legIntended ?? 0) <= 0,
+          bbIntended: p.bbIntended ?? 0, bbStep: (p.bbIntended ?? 0) > 0 ? s : -99, bbTopped: (p.bbIntended ?? 0) <= 0, bbPx: (p.bbIntended ?? 0) > 0 ? open : 0,
         };
       } else {
         const newQty = old.qty + q;
@@ -413,6 +445,7 @@ function applyFill(a: string, open: number, s: number): void {
         // (rollover, conversion, breakeven lock) for a position whose
         // thesis entry never changed, so the exit logic keeps reading
         // the first tranche's fill price.
+        if ((p.bbIntended ?? 0) > 0) { old.bbIntended = p.bbIntended ?? 0; old.bbStep = s; old.bbTopped = false; old.bbPx = open; }
         if (!(p.mode === "dip" && old.dipIntended > 0)) {
           old.entryPx = (old.entryPx * Number(old.qty) + open * Number(q)) / Number(newQty);
         }
@@ -698,10 +731,32 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   // awaits its top-up the cash is reserved: ordinary adds stand down
   // so they cannot spend the tranche cash at the local top the
   // staging exists to avoid.
+  // v34 staged buyback top-up: complete the intended buyback size
+  // on a pullback turn (price off its peak, turning up, melt intact)
+  // or after eight steps if the position has not broken down. Only
+  // the first tranche marks through the post-buyback dip that sets
+  // the scored drawdown; the top-up buys that dip's turn instead.
+  if (!ps.bbTopped && ps.bbIntended > 0) {
+    const bbAge = s - ps.bbStep;
+    if (bbAge > 12) ps.bbTopped = true;
+    else if (bbAge >= 2 && s < 283 && gain > -0.03 && sn !== null && sn.avgR24 >= 0.005
+        && ((close <= ps.peakPx * 0.995 && closes[a].length >= 2 && close > closes[a][closes[a].length - 2] && me.r2 > -0.002 && (ps.bbPx <= 0 || close <= ps.bbPx * 1.01))
+            || (ps.bbPx > 0 && close <= ps.bbPx * 1.001)
+            || (bbAge >= 8 && gain > -0.015 && (ps.bbPx <= 0 || close <= ps.bbPx * 1.02)))) {
+      const expNow = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
+      const rest = ps.bbIntended - expNow;
+      if (rest >= 0.15) {
+        const d = doBuy(a, rest, E, "trend", 0);
+        if (d.action === "buy") { ps.bbTopped = true; return d; }
+      } else {
+        ps.bbTopped = true;
+      }
+    }
+  }
   if (!ps.legTopped && age > 16) ps.legTopped = true;
   if (!ps.legTopped && !ps.trimmed && !ps.spikeDone && age >= 2 && s < 280 && gain > -0.025 && sn !== null && sn.avgR24 >= 0.01
       && ((close <= ps.peakPx * 0.995 && closes[a].length >= 2 && close > closes[a][closes[a].length - 2] && me.r2 > -0.002)
-          || (age >= 6 && close >= ps.entryPx * 1.008 && me.score >= 0.8)
+          || (age >= 6 && close >= ps.entryPx * 1.006 && me.score >= 0.8)
           || (age >= 12 && gain > -0.015))) {
     const expNow = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
     const rest = ps.legIntended - expNow;
@@ -714,37 +769,48 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
   }
   const exp = eNum > 0 ? Number((ps.qty * BigInt(Math.round(close))) / P) / eNum : 0;
   const legPending = ASSETS.some((x) => pos[x] && pos[x]!.legIntended > 0 && !pos[x]!.legTopped);
+  let bbReserve = 0;
+  for (const x of ASSETS) {
+    const px2 = pos[x];
+    if (x !== a && px2 && px2.bbIntended > 0 && !px2.bbTopped) {
+      const expX = eNum > 0 ? Number((px2.qty * BigInt(Math.round(latest[x]))) / P) / eNum : 0;
+      bbReserve += Math.max(0, px2.bbIntended - expX);
+    }
+  }
   if (s < 280 && exp < 0.90 && !legPending && !(ps.reclaim && age < 16 && gain < 0.03)) {
     if (ps.trimmed && s - ps.trimStep >= 3 && close <= ps.trimPx * 0.995 && stretch <= 0.005 && close < ps.peakPx * 0.985
         && me.score >= 1.0 && me.r4 >= 0 && me.r24 > 0.005 && sn && (sn.leader === a || s >= Math.max(PAR.endgame, 252))) {
       ps.trimmed = false;
-      return doBuy(a, PAR.buybackFrac, E, "trend", 0);
+      return doBuy(a, PAR.buybackFrac, E, "trend", 0, false, 0, 0, 0, 1, bbReserve);
     }
     // Strength buyback of a trim, but only off the highs: buying back
     // within 1% of the peak churns against the rollover exit.
     if (ps.trimmed && s - ps.trimStep >= 6 && s < Math.max(PAR.endgame, 252) && me.score >= 1.5 && me.r8 >= 0.02 && close <= ps.peakPx * 0.99 && sn && sn.leader === a) {
       ps.trimmed = false;
-      return doBuy(a, 0.35, E, "trend", 0);
+      return doBuy(a, 0.35, E, "trend", 0, false, 0, 0, 0, 0, bbReserve);
     }
     // Melt-up completion: deploy idle cash into the leader once the
     // melt-up is confirmed (gain, score, common-factor thrust), instead
     // of leaving 20% stranded below the minimum trade size.
     if (!ps.trimmed && age >= 2 && gain > 0.012 && exp < 0.90 && me.score >= 1.2 && me.r2 > 0 && sn && sn.avgR4 >= 0.003 && sn.leader === a) {
-      return doBuy(a, 0.20, E, "trend", 0);
+      return doBuy(a, 0.20, E, "trend", 0, false, 0, 0, 0, 0, bbReserve);
     }
     // Winner adds also require the asset itself still rising over
     // the last 2 bars: pyramiding on lagging basket momentum alone
     // buys local tops when the tape rolls over.
     if (!ps.trimmed && age >= 2 && gain > 0 && exp < PAR.winnerExp && me.score >= PAR.winnerScore && me.r2 > 0 && sn && sn.avgR4 >= 0.002
         && (sn.avgR24 >= 0.02 || gain > 0.015) && !(gain > 0.02 && me.r24 < 0.02)) {
-      return doBuy(a, PAR.winnerAdd, E, "trend", 0);
+      return doBuy(a, PAR.winnerAdd, E, "trend", 0, false, 0, 0, 0, 0, bbReserve);
     }
     if (gain > -0.025 && close < ps.peakPx * 0.985 && me.depth48 >= 0.006 && me.r2 > 0 && sn && sn.avgR48 > -0.02 && exp < 0.85) {
-      return doBuy(a, exp < 0.60 ? 0.55 : 0.35, E, "trend", 0);
+      return doBuy(a, exp < 0.60 ? 0.55 : 0.35, E, "trend", 0, false, 0, 0, 0, 0, bbReserve);
     }
     if (ps.pbArmed && gain > 0.01 && close < ps.peakPx * Math.min(PAR.pbDepth, 0.99) && close > me.emaS && me.r24 >= 0.01) {
       ps.pbArmed = false;
-      return doBuy(a, PAR.pbAdd, E, "trend", 0);
+      // v34: an endgame pullback add is staged like a buyback (first
+      // tranche now, remainder on the pullback turn), so only part of
+      // the add marks through the dip that follows a vertical move.
+      return doBuy(a, PAR.pbAdd, E, "trend", 0, false, 0, 0, 0, s >= 252 ? 1 : 0, bbReserve);
     }
   }
   return HOLD;
@@ -777,7 +843,7 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
         && me.score >= PAR.basketScore && me.r8 >= PAR.basketR8 && expTotal + pendExp < PAR.basketCap
         && s - le.step >= basketCool && s < Math.max(PAR.endgame, 252)) {
       const intended = PAR.basketFrac * riskScale(s);
-      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      if (s >= 240) return doBuy(a, intended * 0.55, E, "trend", 0, false, 0, 0, intended);
       return doBuy(a, intended, E, "trend", 0);
     }
     // Trim-funded second leg: after a trim, freed cash may fund a strong leg.
@@ -797,7 +863,7 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
     if (divReq && divReq.asset === a && s - divReq.step <= 4 && expTotal + pendExp < 0.85 && me.score >= 0.7 && me.r8 >= 0.006) {
       divReq = null;
       const intended = PAR.leg2Frac * riskScale(s);
-      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      if (s >= 240) return doBuy(a, intended * 0.55, E, "trend", 0, false, 0, 0, intended);
       return doBuy(a, intended, E, "trend", 0);
     }
     // Dip second position while another dip is held, exposure capped.
@@ -846,7 +912,7 @@ function entries(a: string, s: number, close: number, me: Ind, sn: Snap | null, 
   if (thrust && sn.avgR24 >= 0.02 && me.score >= PAR.basketScore && me.r8 >= PAR.basketR8) {
     if (!(softBlock && me.score < 1.5)) {
       const intended = PAR.tbFrac * scale;
-      if (s >= 240) return doBuy(a, intended * 0.6, E, "trend", 0, false, 0, 0, intended);
+      if (s >= 240) return doBuy(a, intended * 0.55, E, "trend", 0, false, 0, 0, intended);
       return doBuy(a, intended, E, "trend", 0);
     }
   }
