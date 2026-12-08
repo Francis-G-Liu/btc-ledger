@@ -1,4 +1,7 @@
-// BTC Ledger v30 — v29 frame with melt-regime discipline on the
+// BTC Ledger v31 — v30 frame with a faded-winner final-steps
+// profit lock-in (below). Everything else is v30 unchanged.
+//
+// v30 kept the v29 frame with melt-regime discipline on the
 // rollover and rotation exits, a stale exit for pure-trend entries
 // that never worked, and a near-full endgame spike bank.
 //
@@ -66,6 +69,20 @@
 // perturbation worst 1.1268 (1.1130) with every seed 1-30 at or
 // above v29 and bootstrap median/p10/min all higher. See
 // PROGRESS.md.
+//
+// v31 changes one rule: the final-steps profit lock-in also banks
+// a winner up more than 1.2% that has faded off its peak (close
+// below 99.7% of the peak close, or a negative 4-bar return),
+// where v30 required 1.5% outright. On practice the ETH melt leg
+// stood at +1.35% at step 285, 0.4% below its peak, and rode the
+// forced close down; banking it at the step-286 open instead
+// lifts practice to 1.1754 and final BTC to 1.1943. The fade
+// condition keeps a winner still making highs invested for its
+// last two steps. Every robustness gate is at or above v30:
+// mirror, perturbation worst (seeds 1-10), held-out worsts
+// (11-20, 21-30), fresh seeds 31-40, segments and block
+// bootstrap are identical or higher, and no perturbed tape
+// scores below v30. See PROGRESS.md.
 import { createInterface } from "node:readline";
 
 const ASSETS = ["ETH", "SOL", "RAY"];
@@ -567,10 +584,14 @@ function manage(a: string, s: number, close: number, me: Ind, sn: Snap | null, E
     if (age >= 96 && gain < 0.01) return doSell(a, 1.0, E, gain); // time stop
   }
   // Final-steps profit lock-in: with two steps left a winner up more
-  // than 1.5% is banked in full once; a closing reversal then cannot
-  // deepen the scored drawdown, and the forced closing sale would pay
-  // the same fee anyway.
-  if (s >= 285 && gain > 0.015 && !ps.lockDone) {
+  // than 1.5% is banked in full once; a winner up more than 1.2%
+  // that has faded off its peak (close below 99.7% of the peak
+  // close, or a negative 4-bar return) is banked too. A closing
+  // reversal then cannot deepen the scored drawdown, and the
+  // forced closing sale would pay the same fee anyway; a winner
+  // still making highs keeps its last two steps, because banking
+  // it early only sells the close.
+  if (s >= 285 && gain > 0.012 && (gain > 0.015 || close < ps.peakPx * 0.997 || me.r4 < 0) && !ps.lockDone) {
     ps.lockDone = true;
     return doSell(a, 1.0, E, gain);
   }

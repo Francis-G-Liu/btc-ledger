@@ -1,4 +1,4 @@
-# BTC Ledger v30
+# BTC Ledger v31
 
 [![make.fun](https://img.shields.io/badge/make.fun-btc--ledger-blue)](https://make.fun/?ref=weyfgvzj)
 
@@ -29,7 +29,12 @@ noise; the parabolic exit handles exhaustion), pure-trend entries
 that have not worked after 24 steps exit in full (converted dips
 exempt), the endgame spike bank sells 98% on a 0.8% 4-bar thrust
 (the stub keeps the buyback's thesis anchor alive), and grind
-entries size a touch smaller.
+entries size a touch smaller. v31 adds a faded-winner final-steps
+lock-in: from step 285 a position up more than 1.2% that has faded
+off its peak is banked in full, where v30 required 1.5% outright —
+banking a faded winner two steps early protects the scored
+drawdown at no fee cost, while a winner still making highs keeps
+its last two steps.
 It mirrors the ledger's exact integer accounting
 internally (next-open fills, 0.3% fee, percent-of-holdings sizing,
 pending buys reserving cash), so its two graded runs make identical
